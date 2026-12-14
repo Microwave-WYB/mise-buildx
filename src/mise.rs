@@ -9,12 +9,15 @@ pub fn collect_outputs(
     task: &str,
     extra: &[String],
     ignore: &[String],
+    mise_env: Option<&str>,
 ) -> Res<Vec<String>> {
     collect_with(root, task, extra, ignore, |dir, name| {
-        let output = Command::new("mise")
-            .args(["tasks", "info", "--json", name])
-            .current_dir(dir)
-            .output()?;
+        let mut cmd = Command::new("mise");
+        cmd.args(["tasks", "info", "--json", name]).current_dir(dir);
+        if let Some(env_val) = mise_env {
+            cmd.env("MISE_ENV", env_val);
+        }
+        let output = cmd.output()?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!("mise tasks info {name}: {}", stderr.trim()).into());

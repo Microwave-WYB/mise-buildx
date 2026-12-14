@@ -58,8 +58,8 @@ Config primitives:
 2. **`[caches.<name>]`** — BuildKit cache mount:
    - `target` — absolute container path (required)
    - `env` — optional env var name; when set, emits `ENV <var>="<target>"` in the build container (unless overridden in `[env]` or by `mise.toml`'s `[env]`)
-   - `scope` — `"shared"` (default) or `"workspace"` (appends an FNV-1a 64-bit hash of hostname + workspace root + git branch/ref so different machines, worktrees, and concurrent CI/container runners never collide)
-   - `sharing` — `"shared"` (default), `"locked"`, or `"private"`
+   - `scope` — `"shared"` (default) or `"workspace"` (appends an FNV-1a 64-bit hash of the workspace root path, or explicit `MISE_BUILDX_WORKSPACE_KEY` / `workspace_key` when set)
+   - `sharing` — `"shared"` (default), `"locked"`, or `"private"` (use `"private"` for concurrent CI/sandbox runs sharing one workspace cache without serializing or creating throwaway cache IDs)
    - `mise`'s `MISE_DATA_DIR` (`/opt/mise-data`) is cached automatically unless overridden: root `mise` config/lock files are copied first so `mise install` runs in its own cached, `sharing=locked` layer (skipping install completely on source-only edits), while `COPY . .` + `mise run`/`exec` mount `MISE_DATA_DIR` with `sharing=shared` so concurrent builds run in parallel. `MISE_CACHE_DIR` stays ephemeral so stale task-cache metadata does not collide with BuildKit layer caching.
 3. **`[env]`** — non-secret `KEY = "VALUE"` map injected into the build container.
 4. **`[secrets.<id>]`** — BuildKit secrets (never baked into image layers):

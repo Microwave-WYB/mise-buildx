@@ -17,12 +17,12 @@ const ROOT_MISE_FILES: &[&str] = &[
     ".mise.toml",
     "mise.lock",
     ".tool-versions",
-    "mise.config.toml",
-    ".mise.config.toml",
     ".mise/config.toml",
     "mise/config.toml",
+    ".config/mise.toml",
+    ".config/mise/config.toml",
 ];
-const EXTRACT_SH: &str = r#"rm -rf /mise-buildx-out && mkdir -p /mise-buildx-out; IFS=""; for pat in "$@"; do m=( $pat ); [ ${#m[@]} -gt 0 ] && [ -e "${m[0]}" ] || { echo "mise-buildx: no files matched: $pat" >&2; exit 1; }; for f in "${m[@]}"; do f="${f%/}"; mkdir -p "/mise-buildx-out/$(dirname "$f")"; if [ -d "$f" ]; then mkdir -p "/mise-buildx-out/$f" && cp -a "$f/." "/mise-buildx-out/$f/"; else cp -a "$f" "/mise-buildx-out/$f"; fi; done; done"#;
+const EXTRACT_SH: &str = r#"rm -rf /mise-buildx-out && mkdir -p /mise-buildx-out; IFS=""; for pat in "$@"; do m=( $pat ); [ ${#m[@]} -gt 0 ] && [ -e "${m[0]}" ] || { echo "mise-buildx: no files matched: $pat" >&2; exit 1; }; for f in "${m[@]}"; do f="${f%/}"; mkdir -p -- "/mise-buildx-out/$(dirname -- "$f")"; if [ -d "$f" ]; then mkdir -p -- "/mise-buildx-out/$f" && cp -a -- "$f/." "/mise-buildx-out/$f/"; else cp -a -- "$f" "/mise-buildx-out/$f"; fi; done; done"#;
 
 #[derive(Parser)]
 #[command(
@@ -129,6 +129,7 @@ fn run() -> Res<u8> {
                 &run_args.task,
                 &run_args.common.outputs,
                 &ignore_patterns,
+                config.env.get("MISE_ENV").map(String::as_str),
             )?;
             let mise_cmd =
                 format_run_cmd(&run_args.task, &run_args.task_args, run_args.common.force);
@@ -187,8 +188,13 @@ fn exec_build(
             .unwrap_or_default()
             .as_nanos()
     };
-    let ws_hash = fnv1a64(workspace_identity(root).as_bytes());
-    let mise_files = discover_mise_files(root);
+    let env_ws_key = env::var("MISE_BUILDX_WORKSPACE_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let ws_key = resolve_workspace_key(root, config, env_ws_key.as_deref());
+    let ws_hash = fnv1a64(ws_key.as_bytes());
+    let mise_files = discover_mise_files(root, config.env.get("MISE_ENV").map(String::as_str));
     let dockerfile = synthesize_dockerfile(
         config,
         root,
@@ -263,67 +269,75 @@ fn find_root() -> Res<PathBuf> {
     Ok(fs::canonicalize(env::current_dir()?)?)
 }
 
-fn detect_hostname() -> String {
-    if let Ok(host) = env::var("HOSTNAME") {
-        let trimmed = host.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    if let Ok(host) = fs::read_to_string("/etc/hostname") {
-        let trimmed = host.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    if let Ok(output) = Command::new("hostname").output() {
-        let host = String::from_utf8_lossy(&output.stdout);
-        let trimmed = host.trim();
-        if output.status.success() && !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    "unknown".into()
+fn resolve_workspace_key(root: &Path, config: &Config, env_key: Option<&str>) -> String {
+    env_key
+        .or(config.workspace_key.as_deref())
+        .map(String::from)
+        .unwrap_or_else(|| root.to_string_lossy().into_owned())
 }
 
-fn detect_git_ref(root: &Path) -> String {
-    if let Ok(output) = Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(root)
-        .output()
-    {
-        let branch = String::from_utf8_lossy(&output.stdout);
-        let trimmed = branch.trim();
-        if output.status.success() && !trimmed.is_empty() && trimmed != "HEAD" {
-            return trimmed.to_string();
-        }
-    }
-    for var in ["GITHUB_HEAD_REF", "GITHUB_REF_NAME"] {
-        if let Ok(val) = env::var(var) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    "detached".into()
-}
-
-fn workspace_identity(root: &Path) -> String {
-    format!(
-        "{}\0{}\0{}",
-        detect_hostname(),
-        root.to_string_lossy(),
-        detect_git_ref(root)
-    )
-}
-
-fn discover_mise_files(root: &Path) -> Vec<String> {
-    ROOT_MISE_FILES
+fn discover_mise_files(root: &Path, mise_env: Option<&str>) -> Vec<String> {
+    let mut files: Vec<String> = ROOT_MISE_FILES
         .iter()
         .filter(|rel| root.join(rel).is_file())
         .map(|rel| (*rel).to_string())
-        .collect()
+        .collect();
+    if let Some(envs) = mise_env {
+        for name in envs.split(',').map(str::trim).filter(|s| {
+            !s.is_empty()
+                && *s != "local"
+                && !s.contains("..")
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        }) {
+            for rel in [
+                format!("mise.{name}.toml"),
+                format!(".mise.{name}.toml"),
+                format!("mise/config.{name}.toml"),
+                format!(".mise/config.{name}.toml"),
+                format!(".config/mise.{name}.toml"),
+                format!(".config/mise/config.{name}.toml"),
+            ] {
+                if root.join(&rel).is_file() && !files.contains(&rel) {
+                    files.push(rel);
+                }
+            }
+        }
+    }
+    files
+}
+
+fn optional_copy_glob(rel: &str) -> String {
+    // Bracket a character in the first path component so BuildKit globs from context root
+    // instead of failing lstat if a parent directory (e.g. .config/) is excluded by .dockerignore.
+    if let Some(rest) = rel.strip_prefix('.') {
+        let mut chars = rest.chars();
+        if let Some(ch) = chars.next() {
+            return format!(".[{ch}]{}", chars.as_str());
+        }
+    }
+    let mut chars = rel.chars();
+    match chars.next() {
+        Some(ch) => format!("[{ch}]{}", chars.as_str()),
+        None => rel.to_string(),
+    }
+}
+
+fn optional_copy_parents(files: &[String]) -> String {
+    let mut items: Vec<String> = files
+        .iter()
+        .map(|rel| serde_json::to_string(&optional_copy_glob(rel)).unwrap())
+        .collect();
+    items.push(serde_json::to_string("./").unwrap());
+    format!("COPY --parents [{}]", items.join(", "))
+}
+
+fn heredoc_delim(body: &str) -> String {
+    let mut delim = String::from("MISE_BUILDX_EOF");
+    while body.lines().any(|line| line == delim) {
+        delim.push('_');
+    }
+    delim
 }
 
 fn prepare_custom_dockerfile(raw: &str, target: Option<&str>) -> Res<(String, String)> {
@@ -469,9 +483,7 @@ fn synthesize_dockerfile(
             install_mounts.join(" \\\n    ")
         )?;
     } else {
-        for rel in mise_files {
-            writeln!(df, "COPY {rel} ./{rel}")?;
-        }
+        writeln!(df, "{}", optional_copy_parents(mise_files))?;
         writeln!(
             df,
             "RUN {} \\\n    {install_cmd}",
@@ -509,7 +521,12 @@ fn synthesize_dockerfile(
             quoted_pats.join(" ")
         )?;
     }
-    writeln!(df, "RUN {} \\\n    {run_cmd}", run_mounts.join(" \\\n    "))?;
+    let delim = heredoc_delim(&run_cmd);
+    writeln!(
+        df,
+        "RUN {} <<'{delim}'\n{run_cmd}\n{delim}",
+        run_mounts.join(" \\\n    ")
+    )?;
 
     if !outputs.is_empty() {
         writeln!(
@@ -616,7 +633,7 @@ mod tests {
         assert!(df.contains("ENV UV_CACHE_DIR=\"/cache/uv\""));
         assert!(df.contains("ENV FOO=\"a\\$1\""));
         assert!(df.contains("ENV MISE_TRUSTED_CONFIG_PATHS=/work"));
-        assert!(df.contains("COPY mise.toml ./mise.toml\nCOPY mise.lock ./mise.lock\nRUN "));
+        assert!(df.contains("COPY --parents [\"[m]ise.toml\", \"[m]ise.lock\", \"./\"]\nRUN "));
         assert!(df.contains("    mise install\nCOPY . .\nARG MISE_BUILDX_NONCE=42\n"));
         assert!(df.contains(
             "--mount=type=cache,id=mise-buildx-mise-data,target=/opt/mise-data,sharing=locked"
@@ -627,7 +644,8 @@ mod tests {
         assert!(df.contains("--mount=type=secret,id=tok,env=TOK"));
         assert!(df.contains("--mount=type=secret,id=rc,target=/root/.rc"));
         assert!(df.contains("--mount=type=secret,id=def,target=/run/secrets/def"));
-        assert!(df.contains("    mise run --force 'check' -- '--all'"));
+        assert!(df
+            .contains("<<'MISE_BUILDX_EOF'\nmise run --force 'check' -- '--all'\nMISE_BUILDX_EOF"));
         assert!(!df.contains("mise_buildx_artifacts"));
     }
 
@@ -649,10 +667,12 @@ mod tests {
         assert!(df_out.contains("FROM scratch AS mise_buildx_artifacts"));
         assert!(df_out.contains("mise run 'build'"));
 
-        let exec_cmd = format_exec_cmd(&["cargo".into(), "test".into(), "-p".into(), "foo".into()]);
+        let exec_cmd = format_exec_cmd(&["sh".into(), "-c".into(), "echo one\necho two\\".into()]);
         let df_exec =
             synthesize_dockerfile(&config, root, &exec_cmd, &[], Some(7), 0xabcd, &[]).unwrap();
-        assert!(df_exec.contains("    mise exec -- 'cargo' 'test' '-p' 'foo'"));
+        assert!(df_exec.contains(
+            "<<'MISE_BUILDX_EOF'\nmise exec -- 'sh' '-c' 'echo one\necho two\\'\nMISE_BUILDX_EOF"
+        ));
     }
 
     #[test]
@@ -665,6 +685,31 @@ mod tests {
         let (_, target_stage) =
             prepare_custom_dockerfile("FROM rust:1.85 AS ci\nFROM alpine", Some("ci")).unwrap();
         assert_eq!(target_stage, "ci");
+    }
+
+    #[test]
+    fn resolves_workspace_key_and_discovers_mise_files() {
+        let config = Config::parse_and_merge(Some("workspace_key = 'from-cfg'"), None).unwrap();
+        let root = Path::new("/repo/work");
+        assert_eq!(
+            resolve_workspace_key(root, &config, Some("from-env")),
+            "from-env"
+        );
+        assert_eq!(resolve_workspace_key(root, &config, None), "from-cfg");
+        assert_eq!(
+            resolve_workspace_key(root, &Config::default(), None),
+            "/repo/work"
+        );
+
+        let dir = env::temp_dir().join(format!("mbx-discover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".config/mise")).unwrap();
+        fs::write(dir.join(".config/mise/config.toml"), "").unwrap();
+        fs::write(dir.join("mise.ci.toml"), "").unwrap();
+        fs::write(dir.join("mise.local.toml"), "").unwrap();
+        let files = discover_mise_files(&dir, Some("ci,local"));
+        assert_eq!(files, [".config/mise/config.toml", "mise.ci.toml"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

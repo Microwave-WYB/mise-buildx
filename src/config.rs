@@ -34,6 +34,7 @@ from = "debian:trixie-slim" # or: dockerfile = "Dockerfile.ci", target = "ci", d
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub builder: Option<String>,
+    pub workspace_key: Option<String>,
     #[serde(default)]
     pub ignore_outputs: Vec<String>,
     #[serde(default)]
@@ -127,6 +128,7 @@ impl Config {
         let mut config = base.map(parse_one).transpose()?.unwrap_or_default();
         if let Some(overlay) = local.map(parse_one).transpose()? {
             config.builder = overlay.builder.or(config.builder);
+            config.workspace_key = overlay.workspace_key.or(config.workspace_key);
             config.ignore_outputs.extend(overlay.ignore_outputs);
             if overlay.image.from.is_some() || overlay.image.dockerfile.is_some() {
                 config.image.from = overlay.image.from;
@@ -146,6 +148,21 @@ fn parse_one(source: &str) -> Res<Config> {
     let config: Config = toml::from_str(source)?;
     if config.image.from.is_some() && config.image.dockerfile.is_some() {
         return Err("image cannot set both `from` and `dockerfile`".into());
+    }
+    if config
+        .workspace_key
+        .as_deref()
+        .is_some_and(|key| key.trim().is_empty())
+    {
+        return Err("workspace_key cannot be empty".into());
+    }
+    for (key, val) in &config.env {
+        if !is_valid_env_name(key) {
+            return Err(format!("invalid env.{key}").into());
+        }
+        if key == "MISE_DATA_DIR" && (!val.starts_with('/') || has_mount_meta(val)) {
+            return Err("invalid env.MISE_DATA_DIR".into());
+        }
     }
     for (name, cache) in &config.caches {
         let bad_env = cache.env.as_deref().is_some_and(|e| !is_valid_env_name(e));
@@ -204,6 +221,7 @@ rc = { file = "rc", target = "/root/.rc" }
 "#;
         let local = r#"
 builder = "remote-builder"
+workspace_key = "workstation-a"
 ignore_outputs = ["**/.venv"]
 [image]
 dockerfile = "Dockerfile.ci"
@@ -213,6 +231,7 @@ B = "3"
 "#;
         let config = Config::parse_and_merge(Some(base), Some(local)).unwrap();
         assert_eq!(config.builder.as_deref(), Some("remote-builder"));
+        assert_eq!(config.workspace_key.as_deref(), Some("workstation-a"));
         assert_eq!(config.ignore_outputs, ["**/node_modules", "**/.venv"]);
         assert_eq!(config.image.from, None);
         assert_eq!(config.image.dockerfile.as_deref(), Some("Dockerfile.ci"));
@@ -220,8 +239,8 @@ B = "3"
         assert_eq!(config.env["B"], "3");
         assert_eq!(config.secrets["rc"].target.as_deref(), Some("/root/.rc"));
 
-        let hash_a = fnv1a64(b"host-a\0/repo/a\0main");
-        let hash_b = fnv1a64(b"host-b\0/repo/a\0main");
+        let hash_a = fnv1a64(b"/repo/a");
+        let hash_b = fnv1a64(b"/repo/b");
         assert_eq!(
             config.caches["cargo"].id("cargo", hash_a),
             "mise-buildx-cargo"
@@ -245,6 +264,9 @@ B = "3"
 
     #[test]
     fn rejects_invalid_caches_secrets_and_mount_metachars() {
+        assert!(Config::parse_and_merge(Some("workspace_key = ''"), None).is_err());
+        assert!(Config::parse_and_merge(Some("[env]\n'BAD KEY' = '1'"), None).is_err());
+        assert!(Config::parse_and_merge(Some("[env]\nMISE_DATA_DIR = '/opt,bad'"), None).is_err());
         assert!(
             Config::parse_and_merge(Some("[caches.x]\ntarget='/x'\nenv='1BAD'"), None).is_err()
         );
