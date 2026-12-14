@@ -11,7 +11,10 @@ const MISE_VER: &str = "v2026.12.2";
 const EXTRACT_SH: &str = r#"rm -rf /mise-buildx-out && mkdir -p /mise-buildx-out; IFS=""; for pat in "$@"; do m=( $pat ); [ ${#m[@]} -gt 0 ] && [ -e "${m[0]}" ] || { echo "mise-buildx: no files matched: $pat" >&2; exit 1; }; for f in "${m[@]}"; do f="${f%/}"; mkdir -p "/mise-buildx-out/$(dirname "$f")"; if [ -d "$f" ]; then mkdir -p "/mise-buildx-out/$f" && cp -a "$f/." "/mise-buildx-out/$f/"; else cp -a "$f" "/mise-buildx-out/$f"; fi; done; done"#;
 
 #[derive(Parser)]
-#[command(name = "mise-buildx", about = "Run mise tasks on Docker Buildx")]
+#[command(
+    name = "mise-buildx",
+    about = "Run mise tasks and commands on Docker Buildx"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -24,10 +27,12 @@ enum Cmd {
         force: bool,
     },
     Run(RunArgs),
+    #[command(visible_alias = "x")]
+    Exec(ExecArgs),
 }
 
 #[derive(Args)]
-struct RunArgs {
+struct CommonArgs {
     #[arg(long)]
     builder: Option<String>,
     #[arg(long)]
@@ -36,15 +41,29 @@ struct RunArgs {
     no_cache: bool,
     #[arg(long = "outputs")]
     outputs: Vec<String>,
-    #[arg(long = "ignore-outputs")]
-    ignore_outputs: Vec<String>,
     #[arg(long, default_value = "plain", value_parser = ["auto", "plain", "tty"])]
     progress: String,
     #[arg(long)]
     dry_run: bool,
+}
+
+#[derive(Args)]
+struct RunArgs {
+    #[command(flatten)]
+    common: CommonArgs,
+    #[arg(long = "ignore-outputs")]
+    ignore_outputs: Vec<String>,
     task: String,
     #[arg(last = true)]
     task_args: Vec<String>,
+}
+
+#[derive(Args)]
+struct ExecArgs {
+    #[command(flatten)]
+    common: CommonArgs,
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<String>,
 }
 
 struct TmpDir(PathBuf);
@@ -84,22 +103,57 @@ fn run() -> Res<u8> {
             println!("Wrote {}", dst.display());
             Ok(0)
         }
-        Cmd::Run(r) => exec_run(&root, &r),
+        Cmd::Run(r) => {
+            let cfg = Config::load(&root)?;
+            let mut ig = cfg.ignore_outputs.clone();
+            ig.extend(r.ignore_outputs.iter().cloned());
+            let outs = mise::collect_outputs(&root, &r.task, &r.common.outputs, &ig)?;
+            let cmd = format_run_cmd(&r.task, &r.task_args, r.common.force);
+            exec_build(&cfg, &root, &r.common, &outs, &cmd)
+        }
+        Cmd::Exec(e) => {
+            let cfg = Config::load(&root)?;
+            let mut outs = Vec::new();
+            for p in &e.common.outputs {
+                let rel = mise::normalize_rel(&root, &root, p)?;
+                if !outs.contains(&rel) {
+                    outs.push(rel);
+                }
+            }
+            let cmd = format_exec_cmd(&e.command);
+            exec_build(&cfg, &root, &e.common, &outs, &cmd)
+        }
     }
 }
 
-fn exec_run(root: &Path, r: &RunArgs) -> Res<u8> {
-    let cfg = Config::load(root)?;
-    let mut ig = cfg.ignore_outputs.clone();
-    ig.extend(r.ignore_outputs.iter().cloned());
-    let outs = mise::collect_outputs(root, &r.task, &r.outputs, &ig)?;
+fn format_run_cmd(task: &str, args: &[String], force: bool) -> String {
+    let ff = if force { "--force " } else { "" };
+    let mut cmd = format!("mise run {ff}{}", sh_q(task));
+    if !args.is_empty() {
+        cmd.push_str(" --");
+        for a in args {
+            let _ = write!(cmd, " {}", sh_q(a));
+        }
+    }
+    cmd
+}
+
+fn format_exec_cmd(args: &[String]) -> String {
+    let mut cmd = String::from("mise exec --");
+    for a in args {
+        let _ = write!(cmd, " {}", sh_q(a));
+    }
+    cmd
+}
+
+fn exec_build(cfg: &Config, root: &Path, r: &CommonArgs, outs: &[String], cmd: &str) -> Res<u8> {
     let now = || {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos()
     };
-    let df = synthesize_df(&cfg, root, r, &outs, r.force.then(now))?;
+    let df = synthesize_df(cfg, root, cmd, outs, r.force.then(now))?;
     let env_b = env::var("BUILDX_BUILDER").ok().filter(|s| !s.is_empty());
     let (df_arg, _tmp) = match (&cfg.image.dockerignore, r.dry_run) {
         (Some(ig), true) => (format!("<temp Dockerfile with dockerignore={ig}>"), None),
@@ -116,7 +170,7 @@ fn exec_run(root: &Path, r: &RunArgs) -> Res<u8> {
         }
         (None, _) => ("-".into(), None),
     };
-    let args = docker_args(&cfg, root, r, env_b.as_deref(), !outs.is_empty(), &df_arg);
+    let args = docker_args(cfg, root, r, env_b.as_deref(), !outs.is_empty(), &df_arg);
     if r.dry_run {
         let o = if outs.is_empty() {
             "(none)".into()
@@ -188,7 +242,7 @@ fn prepare_custom_df(raw: &str, target: Option<&str>) -> Res<(String, String)> {
 fn synthesize_df(
     cfg: &Config,
     root: &Path,
-    r: &RunArgs,
+    mise_cmd: &str,
     outs: &[String],
     nonce: Option<u128>,
 ) -> Res<String> {
@@ -284,14 +338,7 @@ fn synthesize_df(
         ));
     }
     run_mnts.extend(secs);
-    let ff = if nonce.is_some() { "--force " } else { "" };
-    let mut cmd = format!("mise run {ff}{}", sh_q(&r.task));
-    if !r.task_args.is_empty() {
-        cmd.push_str(" --");
-        for a in &r.task_args {
-            write!(cmd, " {}", sh_q(a))?;
-        }
-    }
+    let mut cmd = mise_cmd.to_string();
     if !outs.is_empty() {
         let pats: Vec<_> = outs.iter().map(|p| sh_q(p)).collect();
         let ex = sh_q(EXTRACT_SH);
@@ -311,7 +358,7 @@ fn synthesize_df(
 fn docker_args(
     cfg: &Config,
     root: &Path,
-    r: &RunArgs,
+    r: &CommonArgs,
     env_b: Option<&str>,
     has_out: bool,
     df: &str,
@@ -373,18 +420,16 @@ mod tests {
         )
         .unwrap();
         let root = Path::new("/nonexistent-mise-buildx");
-        let r = RunArgs {
+        let r = CommonArgs {
             builder: None,
             force: true,
             no_cache: true,
             outputs: vec![],
-            ignore_outputs: vec![],
             progress: "plain".into(),
             dry_run: false,
-            task: "check".into(),
-            task_args: vec!["--all".into()],
         };
-        let d0 = synthesize_df(&cfg, root, &r, &[], Some(42)).unwrap();
+        let c_run = format_run_cmd("check", &["--all".into()], true);
+        let d0 = synthesize_df(&cfg, root, &c_run, &[], Some(42)).unwrap();
         assert!(
             d0.contains("FROM debian:trixie-slim AS mise_buildx_base")
                 && d0.contains("ENV UV_CACHE_DIR=\"/cache/uv\"")
@@ -406,10 +451,33 @@ mod tests {
         assert!(d0.contains("    mise run --force 'check' -- '--all'"));
         assert!(!d0.contains("mise trust"));
         assert!(!d0.contains("mise_buildx_artifacts"));
-        let d1 = synthesize_df(&cfg, root, &r, &["dist/*.bin".into()], None).unwrap();
+        let c_run1 = format_run_cmd("check", &[], false);
+        let d1 = synthesize_df(&cfg, root, &c_run1, &["dist/*.bin".into()], None).unwrap();
         assert!(
             d1.contains("FROM scratch AS mise_buildx_artifacts") && d1.contains("mise run 'check'")
         );
+        let c_exec = format_exec_cmd(&["cargo".into(), "test".into(), "-p".into(), "foo".into()]);
+        let d2 = synthesize_df(&cfg, root, &c_exec, &[], Some(7)).unwrap();
+        assert!(d2.contains("    mise exec -- 'cargo' 'test' '-p' 'foo'"));
+        let parsed = Cli::try_parse_from([
+            "mise-buildx",
+            "x",
+            "--force",
+            "--outputs",
+            "dist/bin",
+            "--",
+            "cargo",
+            "build",
+            "--release",
+        ])
+        .unwrap();
+        match parsed.cmd {
+            Cmd::Exec(e) => {
+                assert!(e.common.force && e.common.outputs == ["dist/bin"]);
+                assert_eq!(e.command, ["cargo", "build", "--release"]);
+            }
+            _ => panic!("expected exec"),
+        }
         let (c1, s1) = prepare_custom_df("FROM rust:1.85\nRUN true", None).unwrap();
         assert_eq!(
             (

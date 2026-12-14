@@ -30,11 +30,15 @@ mise-buildx run --dry-run build
 
 # 4. Run a mise task remotely
 mise-buildx run build -- --release
+
+# 5. Or run a one-shot command remotely (no task definition required)
+mise-buildx exec -- cargo test -p my-crate
 ```
 
 ## CLI
 
 - `mise-buildx init [--force]` — writes a commented `mise-buildx.toml` template in the project root (or updates `.mise-buildx.toml` if that variant is already in use).
+- `mise-buildx exec [OPTIONS] -- <command> [<args>...]` (alias `x`) — runs a one-shot command via `mise exec -- ...` without defining a task. Supports `--builder`, `--force`, `--no-cache`, `--outputs <path>`, `--progress`, and `--dry-run`.
 - `mise-buildx run [OPTIONS] <task> [-- <task-args>...]`
   - `--builder <name>` — overrides `BUILDX_BUILDER` and `mise-buildx.local.toml`'s `builder` (omits `--builder` if unset so Docker uses its active default).
   - `--force` — injects a unique `ARG MISE_BUILDX_NONCE` before `RUN` and passes `mise run --force`, re-running the task while **preserving** warm BuildKit cache mounts.
