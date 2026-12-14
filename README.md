@@ -79,10 +79,40 @@ Before building, `mise-buildx` runs `mise tasks info --json <task>` and recursiv
 - Docker with `docker buildx` (BuildKit v0.10+).
 - For artifact extraction (`--output type=local,dest=.`) and persistent remote caches, use a `docker-container` or `remote` Buildx builder:
   ```sh
-  docker buildx create --name my-builder --driver docker-container --bootstrap
+  docker buildx create --name my-builder --driver docker-container --config buildkitd.toml --bootstrap
   ```
 - For remote builders over SSH/TCP, create a Docker context (`docker context create ...`) and attach a `docker-container` builder to it.
 - Keep `.dockerignore` tidy (exclude `.git`, `target/`, `node_modules/`, etc.) so build context transfer stays fast.
+- **Recommended BuildKit GC (`buildkitd.toml`)**: BuildKit's `[[worker.oci.gcpolicy]]` entries override worker-level limits, and policies with `keepDuration` will not prune recently used caches even under disk pressure. Always finish with an **unconditional catch-all policy (no `keepDuration`)** specifying `reservedSpace`, `maxUsedSpace`, and `minFreeSpace` so active builds cannot fill the host disk:
+  ```toml
+  [worker.oci]
+  enabled = true
+  gc = true
+
+  # Keep hot cache mounts and local source transfers for 14 days up to 100 GB
+  [[worker.oci.gcpolicy]]
+  filters = ["type==exec.cachemount", "type==source.local"]
+  keepDuration = "336h"
+  reservedSpace = "100GB"
+  maxUsedSpace = "100GB"
+  minFreeSpace = "80GB"
+
+  # Keep other build layers up to 30 days within a 150 GB cap
+  [[worker.oci.gcpolicy]]
+  all = true
+  keepDuration = "720h"
+  reservedSpace = "20GB"
+  maxUsedSpace = "150GB"
+  minFreeSpace = "80GB"
+
+  # Hard ceiling (no keepDuration): always prune above 150 GB or below 80 GB free
+  [[worker.oci.gcpolicy]]
+  all = true
+  reservedSpace = "20GB"
+  maxUsedSpace = "150GB"
+  minFreeSpace = "80GB"
+  ```
+  Tune the GB numbers to fit your builder's disk and cache working set (e.g. `200GB`/`300GB` on a 500 GB Docker volume).
 
 ## License
 
