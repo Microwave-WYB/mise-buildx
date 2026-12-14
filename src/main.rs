@@ -224,23 +224,9 @@ fn synthesize_df(
         writeln!(df, "ENV {k}=\"{e}\"")?;
     }
     writeln!(df, "COPY . .")?;
-    if let Some(n) = nonce {
-        writeln!(df, "ARG MISE_BUILDX_NONCE={n}")?;
-    }
     let h = fnv1a64(root.to_string_lossy().as_bytes());
-    let mut mnts = Vec::new();
-    if !cfg.caches.values().any(|c| c.target == ddir) {
-        mnts.push(format!(
-            "--mount=type=cache,id=mise-buildx-mise-data,target={ddir},sharing=locked"
-        ));
-    }
-    for (n, c) in &cfg.caches {
-        let id = c.id(n, h);
-        mnts.push(format!(
-            "--mount=type=cache,id={id},target={},sharing={}",
-            c.target, c.sharing
-        ));
-    }
+    let has_ddir = cfg.caches.values().any(|c| c.target == ddir);
+    let mut secs = Vec::new();
     for (id, s) in &cfg.secrets {
         let m = if let Some(v) = &s.env {
             format!("--mount=type=secret,id={id},env={v}")
@@ -251,8 +237,24 @@ fn synthesize_df(
                 s.target.as_deref().unwrap_or(&def)
             )
         };
-        mnts.push(m);
+        secs.push(m);
     }
+    let mut inst_mnts = Vec::new();
+    if !has_ddir {
+        inst_mnts.push(format!(
+            "--mount=type=cache,id=mise-buildx-mise-data,target={ddir},sharing=locked"
+        ));
+    }
+    for (n, c) in &cfg.caches {
+        if c.scope != "workspace" {
+            let id = c.id(n, h);
+            inst_mnts.push(format!(
+                "--mount=type=cache,id={id},target={},sharing=locked",
+                c.target
+            ));
+        }
+    }
+    inst_mnts.extend(secs.iter().cloned());
     let locked = cfg.env.get("MISE_LOCKED").map_or_else(
         || root.join("mise.lock").exists(),
         |v| !matches!(v.as_str(), "0" | "false"),
@@ -262,8 +264,26 @@ fn synthesize_df(
     } else {
         "mise install"
     };
+    writeln!(df, "RUN {} \\\n    {inst}", inst_mnts.join(" \\\n    "))?;
+    if let Some(n) = nonce {
+        writeln!(df, "ARG MISE_BUILDX_NONCE={n}")?;
+    }
+    let mut run_mnts = Vec::new();
+    if !has_ddir {
+        run_mnts.push(format!(
+            "--mount=type=cache,id=mise-buildx-mise-data,target={ddir},sharing=shared"
+        ));
+    }
+    for (n, c) in &cfg.caches {
+        let id = c.id(n, h);
+        run_mnts.push(format!(
+            "--mount=type=cache,id={id},target={},sharing={}",
+            c.target, c.sharing
+        ));
+    }
+    run_mnts.extend(secs);
     let ff = if nonce.is_some() { "--force " } else { "" };
-    let mut cmd = format!("{inst} && mise run {ff}{}", sh_q(&r.task));
+    let mut cmd = format!("mise run {ff}{}", sh_q(&r.task));
     if !r.task_args.is_empty() {
         cmd.push_str(" --");
         for a in &r.task_args {
@@ -279,7 +299,7 @@ fn synthesize_df(
             pats.join(" ")
         )?;
     }
-    writeln!(df, "RUN {} \\\n    {cmd}", mnts.join(" \\\n    "))?;
+    writeln!(df, "RUN {} \\\n    {cmd}", run_mnts.join(" \\\n    "))?;
     if !outs.is_empty() {
         writeln!(df, "\nFROM scratch AS mise_buildx_artifacts\nCOPY --from=mise_buildx_runner /mise-buildx-out/ /")?;
     }
@@ -363,13 +383,17 @@ mod tests {
         assert!(d0.contains(
             "--mount=type=cache,id=mise-buildx-mise-data,target=/opt/mise-data,sharing=locked"
         ));
+        assert!(d0.contains(
+            "--mount=type=cache,id=mise-buildx-mise-data,target=/opt/mise-data,sharing=shared"
+        ));
         assert!(!d0.contains("mise-buildx-mise-cache") && !d0.contains("MISE_CACHE_DIR"));
         assert!(d0.contains("ARG MISE_BUILDX_NONCE=42"));
         assert!(d0.contains("--mount=type=secret,id=tok,env=TOK"));
         assert!(d0.contains("--mount=type=secret,id=rc,target=/root/.rc"));
         assert!(d0.contains("--mount=type=secret,id=def,target=/run/secrets/def"));
         assert!(d0.contains("ENV MISE_TRUSTED_CONFIG_PATHS=/work"));
-        assert!(d0.contains("mise install && mise run --force 'check' -- '--all'"));
+        assert!(d0.contains("    mise install\nARG MISE_BUILDX_NONCE=42\n"));
+        assert!(d0.contains("    mise run --force 'check' -- '--all'"));
         assert!(!d0.contains("mise trust"));
         assert!(!d0.contains("mise_buildx_artifacts"));
         let d1 = synthesize_df(&cfg, root, &r, &["dist/*.bin".into()], None).unwrap();

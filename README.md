@@ -55,7 +55,7 @@ Config primitives:
    - `target` — absolute container path (required)
    - `scope` — `"shared"` (default) or `"workspace"` (appends a per-worktree FNV-1a 64-bit hash to the cache ID)
    - `sharing` — `"shared"` (default), `"locked"`, or `"private"`
-   - `mise`'s `MISE_DATA_DIR` (`/opt/mise-data`, `locked`) is cached automatically unless overridden; `MISE_CACHE_DIR` stays ephemeral so stale task-cache metadata does not collide with BuildKit layer caching.
+   - `mise`'s `MISE_DATA_DIR` (`/opt/mise-data`) is cached automatically unless overridden: `mise install` runs in its own preceding `RUN` layer with `sharing=locked` (also locking non-workspace caches during install), while `mise run` mounts `MISE_DATA_DIR` with `sharing=shared` and each configured cache with its declared `sharing` so concurrent builds do not serialize behind each other. `MISE_CACHE_DIR` stays ephemeral so stale task-cache metadata does not collide with BuildKit layer caching.
 3. **`[env]`** — non-secret `KEY = "VALUE"` map injected into the build container.
 4. **`[secrets.<id>]`** — BuildKit secrets (never baked into image layers):
    - `{ env = "VAR_NAME" }` — forwards host env var `VAR_NAME` and mounts it directly into `RUN` via `--mount=type=secret,id=<id>,env=VAR_NAME`.

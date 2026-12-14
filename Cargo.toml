@@ -1,6 +1,6 @@
 [package]
 name = "mise-buildx"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Run mise tasks on a Docker Buildx builder with BuildKit caches, secrets, and artifact extraction"
 license = "MIT"
