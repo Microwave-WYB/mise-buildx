@@ -212,6 +212,9 @@ fn synthesize_df(
     if !cfg.env.contains_key("MISE_DATA_DIR") {
         writeln!(df, "ENV MISE_DATA_DIR={ddir}")?;
     }
+    if !cfg.env.contains_key("MISE_TRUSTED_CONFIG_PATHS") {
+        writeln!(df, "ENV MISE_TRUSTED_CONFIG_PATHS=/work")?;
+    }
     for (k, v) in &cfg.env {
         let e = v
             .replace('\\', "\\\\")
@@ -260,7 +263,7 @@ fn synthesize_df(
         "mise install"
     };
     let ff = if nonce.is_some() { "--force " } else { "" };
-    let mut cmd = format!("mise trust -a && {inst} && mise run {ff}{}", sh_q(&r.task));
+    let mut cmd = format!("{inst} && mise run {ff}{}", sh_q(&r.task));
     if !r.task_args.is_empty() {
         cmd.push_str(" --");
         for a in &r.task_args {
@@ -365,7 +368,9 @@ mod tests {
         assert!(d0.contains("--mount=type=secret,id=tok,env=TOK"));
         assert!(d0.contains("--mount=type=secret,id=rc,target=/root/.rc"));
         assert!(d0.contains("--mount=type=secret,id=def,target=/run/secrets/def"));
+        assert!(d0.contains("ENV MISE_TRUSTED_CONFIG_PATHS=/work"));
         assert!(d0.contains("mise install && mise run --force 'check' -- '--all'"));
+        assert!(!d0.contains("mise trust"));
         assert!(!d0.contains("mise_buildx_artifacts"));
         let d1 = synthesize_df(&cfg, root, &r, &["dist/*.bin".into()], None).unwrap();
         assert!(

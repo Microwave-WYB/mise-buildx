@@ -6,11 +6,11 @@ pub type Res<T> = Result<T, Box<dyn Error>>;
 pub const DEFAULT_IMAGE: &str = "debian:trixie-slim";
 
 pub const INIT_TEMPLATE: &str = r#"# mise-buildx.toml (or .mise-buildx.toml); put personal `builder = "..."` in gitignored `mise-buildx.local.toml`
-[image]
-from = "debian:trixie-slim" # or: dockerfile = "Dockerfile.ci", target = "ci", dockerignore = ".dockerignore.buildx"
-
 # Skip discovered task outputs matching these globs (explicit `--outputs` are never filtered):
 # ignore_outputs = ["**/node_modules", "**/node_modules/**", "**/.venv", "**/.venv/**"]
+
+[image]
+from = "debian:trixie-slim" # or: dockerfile = "Dockerfile.ci", target = "ci", dockerignore = ".dockerignore.buildx"
 
 # BuildKit caches — scope: "shared" | "workspace"; sharing: "shared" | "locked" | "private"
 # Rust: cache cargo-bin + rustup too (mise's rust backend symlinks into $CARGO_HOME/bin).
@@ -176,6 +176,11 @@ mod tests {
         assert_eq!(c.caches["t"].id("t", h), format!("mise-buildx-t-{h:016x}"));
         assert_ne!(h, fnv1a64(b"/repo/b"));
         assert!(Config::parse_and_merge(Some(INIT_TEMPLATE), None).is_ok());
+        assert!(Config::parse_and_merge(
+            Some(&INIT_TEMPLATE.replace("# ignore_outputs =", "ignore_outputs =")),
+            None,
+        )
+        .is_ok());
         assert!(Config::parse_and_merge(Some("[secrets.x]\nenv='A'\nfile='b'"), None).is_err());
         assert!(Config::parse_and_merge(Some("[secrets.x]\nenv='A'\ntarget='/x'"), None).is_err());
         let d = std::env::temp_dir().join(format!("mbx-cfg-{}", std::process::id()));
