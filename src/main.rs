@@ -215,10 +215,10 @@ fn synthesize_df(
     if !cfg.env.contains_key("MISE_TRUSTED_CONFIG_PATHS") {
         writeln!(df, "ENV MISE_TRUSTED_CONFIG_PATHS=/work")?;
     }
-    for (n, c) in &cfg.caches {
+    for c in cfg.caches.values() {
         if let Some(ev) = &c.env {
             if !cfg.env.contains_key(ev) {
-                writeln!(df, "ENV {ev}=\"{}\"", escape_env(&c.target_path(n)))?;
+                writeln!(df, "ENV {ev}=\"{}\"", escape_env(&c.target))?;
             }
         }
     }
@@ -227,7 +227,7 @@ fn synthesize_df(
     }
     writeln!(df, "COPY . .")?;
     let h = fnv1a64(root.to_string_lossy().as_bytes());
-    let has_ddir = cfg.caches.iter().any(|(n, c)| c.target_path(n) == ddir);
+    let has_ddir = cfg.caches.values().any(|c| c.target == ddir);
     let mut secs = Vec::new();
     for (id, s) in &cfg.secrets {
         let m = if let Some(v) = &s.env {
@@ -252,7 +252,7 @@ fn synthesize_df(
             let id = c.id(n, h);
             inst_mnts.push(format!(
                 "--mount=type=cache,id={id},target={},sharing=locked",
-                c.target_path(n)
+                c.target
             ));
         }
     }
@@ -280,8 +280,7 @@ fn synthesize_df(
         let id = c.id(n, h);
         run_mnts.push(format!(
             "--mount=type=cache,id={id},target={},sharing={}",
-            c.target_path(n),
-            c.sharing
+            c.target, c.sharing
         ));
     }
     run_mnts.extend(secs);
@@ -368,7 +367,7 @@ mod tests {
     #[test]
     fn synthesize_and_args() {
         let cfg = Config::parse_and_merge(
-            Some("[caches.c]\ntarget='/c'\nscope='workspace'\n[caches.uv]\nenv='UV_CACHE_DIR'\n[env]\nFOO='a$1'\n\
+            Some("[caches.c]\ntarget='/c'\nscope='workspace'\n[caches.uv]\ntarget='/cache/uv'\nenv='UV_CACHE_DIR'\n[env]\nFOO='a$1'\n\
                   [secrets.tok]\nenv='TOK'\n[secrets.rc]\nfile='rc'\ntarget='/root/.rc'\n[secrets.def]\nfile='d'"),
             None,
         )

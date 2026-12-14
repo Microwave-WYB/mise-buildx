@@ -51,9 +51,9 @@ Both `mise-buildx.toml` and `.mise-buildx.toml` are supported (and gitignored `m
 Config primitives:
 
 1. **`[image]`** — `from` (defaults to `"debian:trixie-slim"` with pinned `mise` auto-installed) **or** `dockerfile` (project-provided base Dockerfile, optional `target`, optional `dockerignore`).
-2. **`[caches.<name>]`** — BuildKit cache mount (specify `env`, `target`, or both):
-   - `env` — optional env var name; mounts at `target` (defaulting to `/cache/<name>`) and emits `ENV <var>="<target>"` in the build container (unless overridden in `[env]` or by `mise.toml`'s `[env]`)
-   - `target` — absolute container path (required when `env` is omitted, e.g. `/work/target`)
+2. **`[caches.<name>]`** — BuildKit cache mount:
+   - `target` — absolute container path (required)
+   - `env` — optional env var name; when set, emits `ENV <var>="<target>"` in the build container (unless overridden in `[env]` or by `mise.toml`'s `[env]`)
    - `scope` — `"shared"` (default) or `"workspace"` (appends a per-worktree FNV-1a 64-bit hash to the cache ID)
    - `sharing` — `"shared"` (default), `"locked"`, or `"private"`
    - `mise`'s `MISE_DATA_DIR` (`/opt/mise-data`) is cached automatically unless overridden: `mise install` runs in its own preceding `RUN` layer with `sharing=locked` (also locking non-workspace caches during install), while `mise run` mounts `MISE_DATA_DIR` with `sharing=shared` and each configured cache with its declared `sharing` so concurrent builds do not serialize behind each other. `MISE_CACHE_DIR` stays ephemeral so stale task-cache metadata does not collide with BuildKit layer caching.

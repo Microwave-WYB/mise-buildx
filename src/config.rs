@@ -13,15 +13,15 @@ pub const INIT_TEMPLATE: &str = r#"# mise-buildx.toml (or .mise-buildx.toml); pu
 from = "debian:trixie-slim" # or: dockerfile = "Dockerfile.ci", target = "ci", dockerignore = ".dockerignore.buildx"
 
 # BuildKit caches — scope: "shared" | "workspace"; sharing: "shared" | "locked" | "private"
-# Set `env` (auto-mounts at /cache/<name> and sets ENV) and/or explicit `target` (for fixed paths like /work/target).
+# Optional `env` sets ENV <var>="<target>" in the container (unless overridden by mise.toml [env]).
 # [caches]
-# cargo   = { env = "CARGO_HOME" }
-# rustup  = { env = "RUSTUP_HOME" }
-# sccache = { env = "SCCACHE_DIR" }
-# uv      = { env = "UV_CACHE_DIR" }
-# npm     = { env = "NPM_CONFIG_CACHE" }
-# gradle  = { env = "GRADLE_USER_HOME" }
-# target  = { target = "/work/target", scope = "workspace", sharing = "locked" }
+# cargo   = { target = "/cache/cargo",   env = "CARGO_HOME" }
+# rustup  = { target = "/cache/rustup",  env = "RUSTUP_HOME" }
+# sccache = { target = "/cache/sccache", env = "SCCACHE_DIR" }
+# uv      = { target = "/cache/uv",      env = "UV_CACHE_DIR" }
+# npm     = { target = "/cache/npm",     env = "NPM_CONFIG_CACHE" }
+# gradle  = { target = "/cache/gradle",  env = "GRADLE_USER_HOME" }
+# target  = { target = "/work/target",   scope = "workspace", sharing = "locked" }
 # [env]
 # CARGO_TERM_COLOR = "always"
 # [secrets] # env mounts directly as env var; file mounts at target (default /run/secrets/<id>)
@@ -57,7 +57,7 @@ pub struct Image {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cache {
-    pub target: Option<String>,
+    pub target: String,
     #[serde(default = "def_shared")]
     pub scope: String,
     #[serde(default = "def_shared")]
@@ -88,12 +88,6 @@ impl Cache {
             "workspace" => format!("mise-buildx-{name}-{h:016x}"),
             _ => format!("mise-buildx-{name}"),
         }
-    }
-
-    pub fn target_path(&self, name: &str) -> String {
-        self.target
-            .clone()
-            .unwrap_or_else(|| format!("/cache/{name}"))
     }
 }
 
@@ -138,16 +132,12 @@ fn parse_one(src: &str) -> Res<Config> {
         return Err("image cannot set both `from` and `dockerfile`".into());
     }
     for (k, v) in &c.caches {
-        let bad_name = k.is_empty() || k.contains('/') || k.contains("..");
         let bad_env = v.env.as_deref().is_some_and(|e| {
             e.is_empty()
                 || e.as_bytes()[0].is_ascii_digit()
                 || !e.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         });
-        let bad_target = v.target.as_deref().is_some_and(|t| !t.starts_with('/'));
-        let ok = !bad_name
-            && (v.target.is_some() || v.env.is_some())
-            && !bad_target
+        let ok = v.target.starts_with('/')
             && !bad_env
             && matches!(v.scope.as_str(), "shared" | "workspace")
             && matches!(v.sharing.as_str(), "shared" | "locked" | "private");
@@ -174,7 +164,7 @@ mod tests {
     #[test]
     fn config_merge_ids_conflict_and_init() {
         let b = "ignore_outputs=['**/node_modules']\n[image]\nfrom='debian:bookworm-slim'\n\
-            [caches]\nr={env='CARGO_HOME'}\nt={target='/w/t',scope='workspace',sharing='locked'}\n\
+            [caches]\nr={target='/cache/r',env='CARGO_HOME'}\nt={target='/w/t',scope='workspace',sharing='locked'}\n\
             [env]\nA='1'\n[secrets]\nk={env='K'}\nf={file='a',target='/root/.a'}";
         let l = "builder='remote-builder'\nignore_outputs=['**/.venv']\n[image]\ndockerfile='Df'\n[env]\nA='2'\nB='3'";
         let c = Config::parse_and_merge(Some(b), Some(l)).unwrap();
@@ -201,12 +191,10 @@ mod tests {
             None,
         )
         .is_ok());
-        assert_eq!(c.caches["r"].target_path("r"), "/cache/r");
-        assert_eq!(c.caches["t"].target_path("t"), "/w/t");
         assert!(
             Config::parse_and_merge(Some("[caches.x]\ntarget='/x'\nenv='1BAD'"), None).is_err()
         );
-        assert!(Config::parse_and_merge(Some("[caches.x]"), None).is_err());
+        assert!(Config::parse_and_merge(Some("[caches.x]\nenv='CARGO_HOME'"), None).is_err());
         assert!(Config::parse_and_merge(Some("[secrets.x]\nenv='A'\nfile='b'"), None).is_err());
         assert!(Config::parse_and_merge(Some("[secrets.x]\nenv='A'\ntarget='/x'"), None).is_err());
         let d = std::env::temp_dir().join(format!("mbx-cfg-{}", std::process::id()));
