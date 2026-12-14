@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::{error::Error, fs, path::Path};
 
 pub type Res<T> = Result<T, Box<dyn Error>>;
+
 pub const DEFAULT_IMAGE: &str = "debian:trixie-slim";
 
 pub const INIT_TEMPLATE: &str = r#"# mise-buildx.toml (or .mise-buildx.toml); put personal `builder = "..."` in gitignored `mise-buildx.local.toml`
@@ -58,9 +59,9 @@ pub struct Image {
 #[serde(deny_unknown_fields)]
 pub struct Cache {
     pub target: String,
-    #[serde(default = "def_shared")]
+    #[serde(default = "default_shared")]
     pub scope: String,
-    #[serde(default = "def_shared")]
+    #[serde(default = "default_shared")]
     pub sharing: String,
     pub env: Option<String>,
 }
@@ -73,88 +74,113 @@ pub struct Secret {
     pub target: Option<String>,
 }
 
-fn def_shared() -> String {
+fn default_shared() -> String {
     "shared".into()
 }
 
+fn is_valid_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn has_mount_meta(value: &str) -> bool {
+    value
+        .chars()
+        .any(|ch| ch == ',' || ch.is_whitespace() || ch.is_control())
+}
+
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
-    let step = |h: u64, &b: &u8| (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
-    bytes.iter().fold(0xcbf29ce484222325, step)
+    bytes.iter().fold(0xcbf29ce484222325u64, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    })
 }
 
 impl Cache {
-    pub fn id(&self, name: &str, h: u64) -> String {
+    pub fn id(&self, name: &str, workspace_hash: u64) -> String {
         match self.scope.as_str() {
-            "workspace" => format!("mise-buildx-{name}-{h:016x}"),
+            "workspace" => format!("mise-buildx-{name}-{workspace_hash:016x}"),
             _ => format!("mise-buildx-{name}"),
         }
     }
 }
 
-fn read_pair(root: &Path, a: &str, b: &str) -> Res<Option<String>> {
-    let (pa, pb) = (root.join(a), root.join(b));
-    match (pa.exists(), pb.exists()) {
-        (true, true) => Err(format!("both {a} and {b} exist; keep only one").into()),
-        (true, false) => Ok(Some(fs::read_to_string(pa)?)),
-        (false, true) => Ok(Some(fs::read_to_string(pb)?)),
+fn read_config_pair(root: &Path, plain: &str, dot: &str) -> Res<Option<String>> {
+    let plain_path = root.join(plain);
+    let dot_path = root.join(dot);
+    match (plain_path.exists(), dot_path.exists()) {
+        (true, true) => Err(format!("both {plain} and {dot} exist; keep only one").into()),
+        (true, false) => Ok(Some(fs::read_to_string(plain_path)?)),
+        (false, true) => Ok(Some(fs::read_to_string(dot_path)?)),
         (false, false) => Ok(None),
     }
 }
 
 impl Config {
     pub fn load(root: &Path) -> Res<Self> {
-        let base = read_pair(root, "mise-buildx.toml", ".mise-buildx.toml")?;
-        let local = read_pair(root, "mise-buildx.local.toml", ".mise-buildx.local.toml")?;
+        let base = read_config_pair(root, "mise-buildx.toml", ".mise-buildx.toml")?;
+        let local = read_config_pair(root, "mise-buildx.local.toml", ".mise-buildx.local.toml")?;
         Self::parse_and_merge(base.as_deref(), local.as_deref())
     }
 
     pub fn parse_and_merge(base: Option<&str>, local: Option<&str>) -> Res<Self> {
-        let mut c = base.map(parse_one).transpose()?.unwrap_or_default();
-        if let Some(loc) = local.map(parse_one).transpose()? {
-            c.builder = loc.builder.or(c.builder);
-            c.ignore_outputs.extend(loc.ignore_outputs);
-            if loc.image.from.is_some() || loc.image.dockerfile.is_some() {
-                (c.image.from, c.image.dockerfile) = (loc.image.from, loc.image.dockerfile);
+        let mut config = base.map(parse_one).transpose()?.unwrap_or_default();
+        if let Some(overlay) = local.map(parse_one).transpose()? {
+            config.builder = overlay.builder.or(config.builder);
+            config.ignore_outputs.extend(overlay.ignore_outputs);
+            if overlay.image.from.is_some() || overlay.image.dockerfile.is_some() {
+                config.image.from = overlay.image.from;
+                config.image.dockerfile = overlay.image.dockerfile;
             }
-            c.image.target = loc.image.target.or(c.image.target);
-            c.image.dockerignore = loc.image.dockerignore.or(c.image.dockerignore);
-            c.caches.extend(loc.caches);
-            c.env.extend(loc.env);
-            c.secrets.extend(loc.secrets);
+            config.image.target = overlay.image.target.or(config.image.target);
+            config.image.dockerignore = overlay.image.dockerignore.or(config.image.dockerignore);
+            config.caches.extend(overlay.caches);
+            config.env.extend(overlay.env);
+            config.secrets.extend(overlay.secrets);
         }
-        Ok(c)
+        Ok(config)
     }
 }
 
-fn parse_one(src: &str) -> Res<Config> {
-    let c: Config = toml::from_str(src)?;
-    if c.image.from.is_some() && c.image.dockerfile.is_some() {
+fn parse_one(source: &str) -> Res<Config> {
+    let config: Config = toml::from_str(source)?;
+    if config.image.from.is_some() && config.image.dockerfile.is_some() {
         return Err("image cannot set both `from` and `dockerfile`".into());
     }
-    for (k, v) in &c.caches {
-        let bad_env = v.env.as_deref().is_some_and(|e| {
-            e.is_empty()
-                || e.as_bytes()[0].is_ascii_digit()
-                || !e.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        });
-        let ok = v.target.starts_with('/')
+    for (name, cache) in &config.caches {
+        let bad_env = cache.env.as_deref().is_some_and(|e| !is_valid_env_name(e));
+        let ok = !name.is_empty()
+            && !has_mount_meta(name)
+            && cache.target.starts_with('/')
+            && !has_mount_meta(&cache.target)
             && !bad_env
-            && matches!(v.scope.as_str(), "shared" | "workspace")
-            && matches!(v.sharing.as_str(), "shared" | "locked" | "private");
+            && matches!(cache.scope.as_str(), "shared" | "workspace")
+            && matches!(cache.sharing.as_str(), "shared" | "locked" | "private");
         if !ok {
-            return Err(format!("invalid caches.{k}").into());
+            return Err(format!("invalid caches.{name}").into());
         }
     }
-    for (k, s) in &c.secrets {
-        let bad_t = s
+    for (id, secret) in &config.secrets {
+        let bad_env = secret.env.as_deref().is_some_and(|e| !is_valid_env_name(e));
+        let bad_target = secret
             .target
             .as_deref()
-            .is_some_and(|t| !t.starts_with('/') || s.env.is_some());
-        if s.env.is_some() == s.file.is_some() || bad_t {
-            return Err(format!("invalid secrets.{k}").into());
+            .is_some_and(|t| !t.starts_with('/') || has_mount_meta(t) || secret.env.is_some());
+        let bad_file = secret.file.as_deref().is_some_and(|f| {
+            f.is_empty() || f.contains(',') || f.contains('\n') || f.contains('\r')
+        });
+        let has_both_or_neither = secret.env.is_some() == secret.file.is_some();
+        if id.is_empty()
+            || has_mount_meta(id)
+            || has_both_or_neither
+            || bad_env
+            || bad_target
+            || bad_file
+        {
+            return Err(format!("invalid secrets.{id}").into());
         }
     }
-    Ok(c)
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -162,47 +188,88 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_merge_ids_conflict_and_init() {
-        let b = "ignore_outputs=['**/node_modules']\n[image]\nfrom='debian:bookworm-slim'\n\
-            [caches]\nr={target='/cache/r',env='CARGO_HOME'}\nt={target='/w/t',scope='workspace',sharing='locked'}\n\
-            [env]\nA='1'\n[secrets]\nk={env='K'}\nf={file='a',target='/root/.a'}";
-        let l = "builder='remote-builder'\nignore_outputs=['**/.venv']\n[image]\ndockerfile='Df'\n[env]\nA='2'\nB='3'";
-        let c = Config::parse_and_merge(Some(b), Some(l)).unwrap();
-        assert_eq!(c.builder.as_deref(), Some("remote-builder"));
-        assert_eq!(c.ignore_outputs, ["**/node_modules", "**/.venv"]);
+    fn merges_base_and_local_config() {
+        let base = r#"
+ignore_outputs = ["**/node_modules"]
+[image]
+from = "debian:bookworm-slim"
+[caches]
+cargo = { target = "/cache/cargo", env = "CARGO_HOME" }
+target = { target = "/work/target", scope = "workspace", sharing = "locked" }
+[env]
+A = "1"
+[secrets]
+token = { env = "TOKEN" }
+rc = { file = "rc", target = "/root/.rc" }
+"#;
+        let local = r#"
+builder = "remote-builder"
+ignore_outputs = ["**/.venv"]
+[image]
+dockerfile = "Dockerfile.ci"
+[env]
+A = "2"
+B = "3"
+"#;
+        let config = Config::parse_and_merge(Some(base), Some(local)).unwrap();
+        assert_eq!(config.builder.as_deref(), Some("remote-builder"));
+        assert_eq!(config.ignore_outputs, ["**/node_modules", "**/.venv"]);
+        assert_eq!(config.image.from, None);
+        assert_eq!(config.image.dockerfile.as_deref(), Some("Dockerfile.ci"));
+        assert_eq!(config.env["A"], "2");
+        assert_eq!(config.env["B"], "3");
+        assert_eq!(config.secrets["rc"].target.as_deref(), Some("/root/.rc"));
+
+        let hash_a = fnv1a64(b"host-a\0/repo/a\0main");
+        let hash_b = fnv1a64(b"host-b\0/repo/a\0main");
         assert_eq!(
-            (c.image.from, c.image.dockerfile.as_deref()),
-            (None, Some("Df"))
+            config.caches["cargo"].id("cargo", hash_a),
+            "mise-buildx-cargo"
         );
-        assert_eq!((&c.env["A"][..], &c.env["B"][..]), ("2", "3"));
-        assert_eq!(c.secrets["f"].target.as_deref(), Some("/root/.a"));
-        let h = fnv1a64(b"/repo/a");
-        assert_eq!(c.caches["r"].id("r", h), "mise-buildx-r");
-        assert_eq!(c.caches["t"].id("t", h), format!("mise-buildx-t-{h:016x}"));
-        assert_ne!(h, fnv1a64(b"/repo/b"));
+        assert_eq!(
+            config.caches["target"].id("target", hash_a),
+            format!("mise-buildx-target-{hash_a:016x}")
+        );
+        assert_ne!(hash_a, hash_b);
+    }
+
+    #[test]
+    fn init_template_parses_default_and_uncommented() {
         assert!(Config::parse_and_merge(Some(INIT_TEMPLATE), None).is_ok());
-        assert!(Config::parse_and_merge(
-            Some(
-                &INIT_TEMPLATE
-                    .replace("# ignore_outputs =", "ignore_outputs =")
-                    .replace("# [caches]", "[caches]")
-                    .replace("# cargo ", "cargo ")
-            ),
-            None,
-        )
-        .is_ok());
+        let uncommented = INIT_TEMPLATE
+            .replace("# ignore_outputs =", "ignore_outputs =")
+            .replace("# [caches]", "[caches]")
+            .replace("# cargo ", "cargo ");
+        assert!(Config::parse_and_merge(Some(&uncommented), None).is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_caches_secrets_and_mount_metachars() {
         assert!(
             Config::parse_and_merge(Some("[caches.x]\ntarget='/x'\nenv='1BAD'"), None).is_err()
         );
         assert!(Config::parse_and_merge(Some("[caches.x]\nenv='CARGO_HOME'"), None).is_err());
+        assert!(Config::parse_and_merge(Some("[caches.x]\ntarget='/cache,bad'"), None).is_err());
+        assert!(Config::parse_and_merge(Some("[caches.'a,b']\ntarget='/cache'"), None).is_err());
         assert!(Config::parse_and_merge(Some("[secrets.x]\nenv='A'\nfile='b'"), None).is_err());
         assert!(Config::parse_and_merge(Some("[secrets.x]\nenv='A'\ntarget='/x'"), None).is_err());
-        let d = std::env::temp_dir().join(format!("mbx-cfg-{}", std::process::id()));
-        let _ = fs::create_dir_all(&d);
-        fs::write(d.join("mise-buildx.toml"), "").unwrap();
-        assert!(Config::load(&d).is_ok());
-        fs::write(d.join(".mise-buildx.toml"), "").unwrap();
-        assert!(Config::load(&d).is_err());
-        let _ = fs::remove_dir_all(&d);
+        assert!(Config::parse_and_merge(Some("[secrets.'a,b']\nenv='A'"), None).is_err());
+        assert!(Config::parse_and_merge(Some("[secrets.x]\nfile='a,b'"), None).is_err());
+        assert!(
+            Config::parse_and_merge(Some("[secrets.x]\nfile='a'\ntarget='/run/a,b'"), None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_simultaneous_dot_and_plain_configs() {
+        let dir = std::env::temp_dir().join(format!("mbx-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("mise-buildx.toml"), "").unwrap();
+        assert!(Config::load(&dir).is_ok());
+        fs::write(dir.join(".mise-buildx.toml"), "").unwrap();
+        assert!(Config::load(&dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

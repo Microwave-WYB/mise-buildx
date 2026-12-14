@@ -1,6 +1,6 @@
 # mise-buildx
 
-A small, single-binary Rust CLI that executes [`mise`](https://mise.jdx.dev/) tasks on a Docker Buildx builder — giving you persistent BuildKit caches, BuildKit secret forwarding, and automatic extraction of declared task `outputs` back to your local workspace.
+A small, single-binary Rust CLI that executes [`mise`](https://mise.jdx.dev/) tasks and one-shot commands on a Docker Buildx builder — giving you persistent BuildKit caches, BuildKit secret forwarding, and automatic extraction of declared task `outputs` back to your local workspace. Like a lightweight Earthly/Dagger without learning a new build DSL if your repo already uses `mise`.
 
 ## Install
 
@@ -54,13 +54,13 @@ Both `mise-buildx.toml` and `.mise-buildx.toml` are supported (and gitignored `m
 
 Config primitives:
 
-1. **`[image]`** — `from` (defaults to `"debian:trixie-slim"` with pinned `mise` auto-installed) **or** `dockerfile` (project-provided base Dockerfile, optional `target`, optional `dockerignore`).
+1. **`[image]`** — `from` (defaults to `"debian:trixie-slim"` with checksum-verified pinned `mise` auto-installed) **or** `dockerfile` (project-provided base Dockerfile, optional `target`, optional `dockerignore`). If neither `image.dockerignore` nor a root `.dockerignore` exists, `mise-buildx` warns before uploading the full workspace.
 2. **`[caches.<name>]`** — BuildKit cache mount:
    - `target` — absolute container path (required)
    - `env` — optional env var name; when set, emits `ENV <var>="<target>"` in the build container (unless overridden in `[env]` or by `mise.toml`'s `[env]`)
-   - `scope` — `"shared"` (default) or `"workspace"` (appends a per-worktree FNV-1a 64-bit hash to the cache ID)
+   - `scope` — `"shared"` (default) or `"workspace"` (appends an FNV-1a 64-bit hash of hostname + workspace root + git branch/ref so different machines, worktrees, and concurrent CI/container runners never collide)
    - `sharing` — `"shared"` (default), `"locked"`, or `"private"`
-   - `mise`'s `MISE_DATA_DIR` (`/opt/mise-data`) is cached automatically unless overridden: `mise install` runs in its own preceding `RUN` layer with `sharing=locked` (also locking non-workspace caches during install), while `mise run` mounts `MISE_DATA_DIR` with `sharing=shared` and each configured cache with its declared `sharing` so concurrent builds do not serialize behind each other. `MISE_CACHE_DIR` stays ephemeral so stale task-cache metadata does not collide with BuildKit layer caching.
+   - `mise`'s `MISE_DATA_DIR` (`/opt/mise-data`) is cached automatically unless overridden: root `mise` config/lock files are copied first so `mise install` runs in its own cached, `sharing=locked` layer (skipping install completely on source-only edits), while `COPY . .` + `mise run`/`exec` mount `MISE_DATA_DIR` with `sharing=shared` so concurrent builds run in parallel. `MISE_CACHE_DIR` stays ephemeral so stale task-cache metadata does not collide with BuildKit layer caching.
 3. **`[env]`** — non-secret `KEY = "VALUE"` map injected into the build container.
 4. **`[secrets.<id>]`** — BuildKit secrets (never baked into image layers):
    - `{ env = "VAR_NAME" }` — forwards host env var `VAR_NAME` and mounts it directly into `RUN` via `--mount=type=secret,id=<id>,env=VAR_NAME`.

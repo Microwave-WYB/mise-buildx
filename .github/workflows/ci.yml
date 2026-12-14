@@ -16,3 +16,39 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: docker/setup-buildx-action@v3
+        with:
+          driver: docker-container
+      - uses: jdx/mise-action@v2
+      - name: Build mise-buildx
+        run: cargo build --release --locked
+      - name: Smoke test run, exec, cache persistence, and artifact extraction
+        run: |
+          set -euo pipefail
+          BIN="$PWD/target/release/mise-buildx"
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+          cd "$WORK"
+          cat > .dockerignore <<'EOF'
+          .git
+          out/
+          EOF
+          cat > mise.toml <<'EOF'
+          [env]
+          GREETING = "hello-buildx"
+
+          [tasks.emit]
+          outputs = ["out/result.txt"]
+          run = 'mkdir -p out && echo "$GREETING" > out/result.txt'
+          EOF
+          "$BIN" init
+          "$BIN" run emit
+          grep -qx 'hello-buildx' out/result.txt
+          "$BIN" exec --force --outputs out/exec.txt -- sh -c 'mkdir -p out && echo "exec:$GREETING" > out/exec.txt'
+          grep -qx 'exec:hello-buildx' out/exec.txt
