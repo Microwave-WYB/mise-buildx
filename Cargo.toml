@@ -1,0 +1,13 @@
+[package]
+name = "mise-buildx"
+version = "0.1.0"
+edition = "2021"
+description = "Run mise tasks on a Docker Buildx builder with BuildKit caches, secrets, and artifact extraction"
+license = "MIT"
+repository = "https://github.com/Microwave-WYB/mise-buildx"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
