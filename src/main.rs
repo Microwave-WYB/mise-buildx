@@ -215,17 +215,19 @@ fn synthesize_df(
     if !cfg.env.contains_key("MISE_TRUSTED_CONFIG_PATHS") {
         writeln!(df, "ENV MISE_TRUSTED_CONFIG_PATHS=/work")?;
     }
+    for (n, c) in &cfg.caches {
+        if let Some(ev) = &c.env {
+            if !cfg.env.contains_key(ev) {
+                writeln!(df, "ENV {ev}=\"{}\"", escape_env(&c.target_path(n)))?;
+            }
+        }
+    }
     for (k, v) in &cfg.env {
-        let e = v
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('$', "\\$")
-            .replace('\n', "\\n");
-        writeln!(df, "ENV {k}=\"{e}\"")?;
+        writeln!(df, "ENV {k}=\"{}\"", escape_env(v))?;
     }
     writeln!(df, "COPY . .")?;
     let h = fnv1a64(root.to_string_lossy().as_bytes());
-    let has_ddir = cfg.caches.values().any(|c| c.target == ddir);
+    let has_ddir = cfg.caches.iter().any(|(n, c)| c.target_path(n) == ddir);
     let mut secs = Vec::new();
     for (id, s) in &cfg.secrets {
         let m = if let Some(v) = &s.env {
@@ -250,7 +252,7 @@ fn synthesize_df(
             let id = c.id(n, h);
             inst_mnts.push(format!(
                 "--mount=type=cache,id={id},target={},sharing=locked",
-                c.target
+                c.target_path(n)
             ));
         }
     }
@@ -278,7 +280,8 @@ fn synthesize_df(
         let id = c.id(n, h);
         run_mnts.push(format!(
             "--mount=type=cache,id={id},target={},sharing={}",
-            c.target, c.sharing
+            c.target_path(n),
+            c.sharing
         ));
     }
     run_mnts.extend(secs);
@@ -347,6 +350,13 @@ fn docker_args(
     a
 }
 
+fn escape_env(v: &str) -> String {
+    v.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
+        .replace('\n', "\\n")
+}
+
 fn sh_q(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -358,7 +368,7 @@ mod tests {
     #[test]
     fn synthesize_and_args() {
         let cfg = Config::parse_and_merge(
-            Some("[caches.c]\ntarget='/c'\nscope='workspace'\n[env]\nFOO='a$1'\n\
+            Some("[caches.c]\ntarget='/c'\nscope='workspace'\n[caches.uv]\nenv='UV_CACHE_DIR'\n[env]\nFOO='a$1'\n\
                   [secrets.tok]\nenv='TOK'\n[secrets.rc]\nfile='rc'\ntarget='/root/.rc'\n[secrets.def]\nfile='d'"),
             None,
         )
@@ -378,6 +388,7 @@ mod tests {
         let d0 = synthesize_df(&cfg, root, &r, &[], Some(42)).unwrap();
         assert!(
             d0.contains("FROM debian:trixie-slim AS mise_buildx_base")
+                && d0.contains("ENV UV_CACHE_DIR=\"/cache/uv\"")
                 && d0.contains("ENV FOO=\"a\\$1\"")
         );
         assert!(d0.contains(
