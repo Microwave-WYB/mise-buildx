@@ -2,7 +2,8 @@ mod config;
 mod mise;
 
 use clap::{Args, Parser, Subcommand};
-use config::{fnv1a64, Config, Res, DEFAULT_IMAGE, INIT_TEMPLATE};
+use config::{fnv1a64, resolve_secrets, Config, Res, ResolvedSecret, DEFAULT_IMAGE, INIT_TEMPLATE};
+use std::collections::BTreeMap;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fmt::Write as _, fs, io::Write as _, path::Path, path::PathBuf};
@@ -200,6 +201,10 @@ fn exec_build(
             "mise-buildx: warning: no .dockerignore found; the full workspace (including .git and build artifacts) will be sent to BuildKit"
         );
     }
+    let (secrets, skipped_secrets) = resolve_secrets(&config.secrets, |name| env::var(name).ok());
+    for skipped in &skipped_secrets {
+        eprintln!("mise-buildx: {}", skipped.warning());
+    }
     let now_nanos = || {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -213,9 +218,13 @@ fn exec_build(
     let ws_key = resolve_workspace_key(root, config, env_ws_key.as_deref());
     let ws_hash = fnv1a64(ws_key.as_bytes());
     let mise_files = discover_mise_files(root, config.env.get("MISE_ENV").map(String::as_str));
-    let dockerfile = synthesize_dockerfile(
+    let ctx = BuildCtx {
         config,
+        secrets: &secrets,
         root,
+    };
+    let dockerfile = synthesize_dockerfile(
+        &ctx,
         mise_cmd,
         outputs,
         common.force.then(now_nanos),
@@ -243,8 +252,7 @@ fn exec_build(
         (None, _) => ("-".into(), None),
     };
     let args = docker_args(
-        config,
-        root,
+        &ctx,
         common,
         env_builder.as_deref(),
         !outputs.is_empty(),
@@ -399,15 +407,23 @@ fn prepare_custom_dockerfile(raw: &str, target: Option<&str>) -> Res<(String, St
     Ok((format!("{prefix}{}\n", lines.join("\n")), base_stage))
 }
 
+/// The resolved view downstream renders from: validated config, the secrets that
+/// resolved (skipped ones are gone), and the workspace root.
+struct BuildCtx<'a> {
+    config: &'a Config,
+    secrets: &'a BTreeMap<String, ResolvedSecret>,
+    root: &'a Path,
+}
+
 fn synthesize_dockerfile(
-    config: &Config,
-    root: &Path,
+    ctx: &BuildCtx<'_>,
     mise_cmd: &str,
     outputs: &[String],
     nonce: Option<u128>,
     workspace_hash: u64,
     mise_files: &[String],
 ) -> Res<String> {
+    let (config, secrets, root) = (ctx.config, ctx.secrets, ctx.root);
     let (mut df, base_stage) = if let Some(path) = &config.image.dockerfile {
         let raw = fs::read_to_string(root.join(path))?;
         prepare_custom_dockerfile(&raw, config.image.target.as_deref())?
@@ -459,15 +475,12 @@ fn synthesize_dockerfile(
 
     let has_custom_data_dir = config.caches.values().any(|c| c.target == data_dir);
     let mut secret_mounts = Vec::new();
-    for (id, secret) in &config.secrets {
-        let mount = if let Some(env_var) = &secret.env {
-            format!("--mount=type=secret,id={id},env={env_var}")
-        } else {
-            let default_target = format!("/run/secrets/{id}");
-            format!(
-                "--mount=type=secret,id={id},target={}",
-                secret.target.as_deref().unwrap_or(&default_target)
-            )
+    for (id, secret) in secrets {
+        let mount = match secret {
+            ResolvedSecret::Env { var } => format!("--mount=type=secret,id={id},env={var}"),
+            ResolvedSecret::File { target, .. } => {
+                format!("--mount=type=secret,id={id},target={target}")
+            }
         };
         secret_mounts.push(mount);
     }
@@ -562,13 +575,13 @@ fn synthesize_dockerfile(
 }
 
 fn docker_args(
-    config: &Config,
-    root: &Path,
+    ctx: &BuildCtx<'_>,
     common: &CommonArgs,
     env_builder: Option<&str>,
     has_outputs: bool,
     df_arg: &str,
 ) -> Vec<String> {
+    let (config, secrets, root) = (ctx.config, ctx.secrets, ctx.root);
     let mut args = vec!["buildx".into(), "build".into()];
     let mut push_kv = |flag: &str, val: String| args.extend([flag.into(), val]);
     if let Some(builder) = resolve_builder(common, env_builder, config) {
@@ -578,19 +591,20 @@ fn docker_args(
     if common.no_cache {
         push_kv("--no-cache-filter", "mise_buildx_runner".into());
     }
-    for (id, secret) in &config.secrets {
-        if let Some(env_var) = &secret.env {
-            push_kv("--secret", format!("id={id},env={env_var}"));
-        } else if let Some(file_path) = &secret.file {
-            let resolved = if let Some(rest) = file_path.strip_prefix("~/") {
-                env::var("HOME").map_or_else(
-                    |_| PathBuf::from(file_path),
-                    |home| PathBuf::from(home).join(rest),
-                )
-            } else {
-                root.join(file_path)
-            };
-            push_kv("--secret", format!("id={id},src={}", resolved.display()));
+    for (id, secret) in secrets {
+        match secret {
+            ResolvedSecret::Env { var } => push_kv("--secret", format!("id={id},env={var}")),
+            ResolvedSecret::File { src, .. } => {
+                let resolved = if let Some(rest) = src.strip_prefix("~/") {
+                    env::var("HOME").map_or_else(
+                        |_| PathBuf::from(src),
+                        |home| PathBuf::from(home).join(rest),
+                    )
+                } else {
+                    root.join(src)
+                };
+                push_kv("--secret", format!("id={id},src={}", resolved.display()));
+            }
         }
     }
     let (target, output) = if has_outputs {
@@ -737,14 +751,38 @@ mod tests {
         .unwrap()
     }
 
+    fn resolved_of(config: &Config) -> BTreeMap<String, ResolvedSecret> {
+        resolve_secrets(&config.secrets, |_| None).0
+    }
+
+    fn ctx<'a>(
+        config: &'a Config,
+        secrets: &'a BTreeMap<String, ResolvedSecret>,
+        root: &'a Path,
+    ) -> BuildCtx<'a> {
+        BuildCtx {
+            config,
+            secrets,
+            root,
+        }
+    }
+
     #[test]
     fn synthesizes_split_copy_and_checksum_verified_default_image() {
         let config = sample_config();
         let root = Path::new("/nonexistent-mise-buildx");
         let run_cmd = format_run_cmd("check", &["--all".into()], true);
         let mise_files = vec!["mise.toml".into(), "mise.lock".into()];
-        let df = synthesize_dockerfile(&config, root, &run_cmd, &[], Some(42), 0x1234, &mise_files)
-            .unwrap();
+        let secrets = resolved_of(&config);
+        let df = synthesize_dockerfile(
+            &ctx(&config, &secrets, root),
+            &run_cmd,
+            &[],
+            Some(42),
+            0x1234,
+            &mise_files,
+        )
+        .unwrap();
 
         assert!(df.contains("FROM debian:trixie-slim AS mise_buildx_base"));
         assert!(df.contains(MISE_SHA256_X64_MUSL));
@@ -775,8 +813,7 @@ mod tests {
         let root = Path::new("/nonexistent-mise-buildx");
         let run_cmd = format_run_cmd("build", &[], false);
         let df_out = synthesize_dockerfile(
-            &config,
-            root,
+            &ctx(&config, &resolved_of(&config), root),
             &run_cmd,
             &["dist/*.bin".into()],
             None,
@@ -788,8 +825,15 @@ mod tests {
         assert!(df_out.contains("mise run 'build'"));
 
         let exec_cmd = format_exec_cmd(&["sh".into(), "-c".into(), "echo one\necho two\\".into()]);
-        let df_exec =
-            synthesize_dockerfile(&config, root, &exec_cmd, &[], Some(7), 0xabcd, &[]).unwrap();
+        let df_exec = synthesize_dockerfile(
+            &ctx(&config, &resolved_of(&config), root),
+            &exec_cmd,
+            &[],
+            Some(7),
+            0xabcd,
+            &[],
+        )
+        .unwrap();
         assert!(df_exec.contains(
             "<<'MISE_BUILDX_EOF'\nmise exec -- 'sh' '-c' 'echo one\necho two\\'\nMISE_BUILDX_EOF"
         ));
@@ -844,12 +888,25 @@ mod tests {
             progress: "plain".into(),
             dry_run: false,
         };
-        let args_check = docker_args(&config, root, &common, Some("env-b"), false, "-");
+        let secrets = resolved_of(&config);
+        let args_check = docker_args(
+            &ctx(&config, &secrets, root),
+            &common,
+            Some("env-b"),
+            false,
+            "-",
+        );
         assert!(args_check
             .windows(2)
             .any(|w| w == ["--output", "type=cacheonly"]));
 
-        let args_out = docker_args(&config, root, &common, Some("env-b"), true, "-");
+        let args_out = docker_args(
+            &ctx(&config, &secrets, root),
+            &common,
+            Some("env-b"),
+            true,
+            "-",
+        );
         assert!(args_out.windows(2).any(|w| w == ["--builder", "env-b"]));
         assert!(args_out
             .windows(2)
@@ -918,5 +975,75 @@ mod tests {
             Cmd::Doctor(args) => assert_eq!(args.builder.as_deref(), Some("p18-build")),
             _ => panic!("expected doctor subcommand"),
         }
+    }
+
+    #[test]
+    fn skips_unset_secret_and_expands_set_secret_in_dockerfile_and_args() {
+        let config = Config::parse_and_merge(
+            Some(
+                "[secrets.ks]\nfile='${KEYSTORE}'\ntarget='/root/debug.keystore'\n\
+                 [secrets.plain]\nfile='rc'\n\
+                 [secrets.tok]\nenv='TOK'",
+            ),
+            None,
+        )
+        .unwrap();
+        let root = Path::new("/repo/work");
+        let common = CommonArgs {
+            builder: None,
+            force: false,
+            no_cache: false,
+            outputs: vec![],
+            progress: "plain".into(),
+            dry_run: false,
+        };
+
+        let (resolved, skipped) = resolve_secrets(&config.secrets, |name| {
+            (name == "KEYSTORE").then(|| "/keys/dbg.keystore".to_string())
+        });
+        assert!(skipped.is_empty());
+        let df = synthesize_dockerfile(
+            &ctx(&config, &resolved, root),
+            "mise run 'x'",
+            &[],
+            None,
+            0,
+            &[],
+        )
+        .unwrap();
+        assert!(df.contains("--mount=type=secret,id=ks,target=/root/debug.keystore"));
+        assert!(df.contains("--mount=type=secret,id=plain,target=/run/secrets/plain"));
+        let args = docker_args(&ctx(&config, &resolved, root), &common, None, false, "-");
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--secret", "id=ks,src=/keys/dbg.keystore"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--secret", "id=plain,src=/repo/work/rc"]));
+
+        let (resolved, skipped) = resolve_secrets(&config.secrets, |_| None);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(
+            skipped[0].warning(),
+            "secrets.ks skipped: KEYSTORE is not set"
+        );
+        let df = synthesize_dockerfile(
+            &ctx(&config, &resolved, root),
+            "mise run 'x'",
+            &[],
+            None,
+            0,
+            &[],
+        )
+        .unwrap();
+        assert!(!df.contains("id=ks"));
+        assert!(df.contains("--mount=type=secret,id=plain,target=/run/secrets/plain"));
+        assert!(df.contains("--mount=type=secret,id=tok,env=TOK"));
+        let args = docker_args(&ctx(&config, &resolved, root), &common, None, false, "-");
+        assert!(!args.iter().any(|a| a.contains("id=ks")));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--secret", "id=plain,src=/repo/work/rc"]));
+        assert!(args.windows(2).any(|w| w == ["--secret", "id=tok,env=TOK"]));
     }
 }
