@@ -12,16 +12,19 @@ const MISE_SHA256_X64_MUSL: &str =
     "8fcf2b2397c9b01c3d1ebd3af93cd1eef100f40d19d8d0c4a3c3e3c80de79a10";
 const MISE_SHA256_ARM64_MUSL: &str =
     "2f5c21a6bd097808710a686964959ab9517057518e14d531e319bcf17e230821";
-const ROOT_MISE_FILES: &[&str] = &[
+// mise config files read in one config root (the repo root or a `[monorepo].config_roots` entry).
+// `mise.local.toml` is deliberately absent: local overrides stay out of the install layer.
+const MISE_CONFIG_FILES: &[&str] = &[
     "mise.toml",
     ".mise.toml",
-    "mise.lock",
     ".tool-versions",
     ".mise/config.toml",
     "mise/config.toml",
     ".config/mise.toml",
     ".config/mise/config.toml",
 ];
+// mise writes a config file's lockfile next to it: `<dir>/mise.lock`, or `<dir>/mise.<env>.lock`.
+const MISE_CONFIG_DIRS: &[&str] = &["", ".mise/", "mise/", ".config/", ".config/mise/"];
 const EXTRACT_SH: &str = r#"rm -rf /mise-buildx-out && mkdir -p /mise-buildx-out; IFS=""; for pat in "$@"; do m=( $pat ); [ ${#m[@]} -gt 0 ] && [ -e "${m[0]}" ] || { echo "mise-buildx: no files matched: $pat" >&2; exit 1; }; for f in "${m[@]}"; do f="${f%/}"; mkdir -p -- "/mise-buildx-out/$(dirname -- "$f")"; if [ -d "$f" ]; then mkdir -p -- "/mise-buildx-out/$f" && cp -a -- "$f/." "/mise-buildx-out/$f/"; else cp -a -- "$f" "/mise-buildx-out/$f"; fi; done; done"#;
 
 #[derive(Parser)]
@@ -300,35 +303,148 @@ fn resolve_workspace_key(root: &Path, config: &Config, env_key: Option<&str>) ->
         .unwrap_or_else(|| root.to_string_lossy().into_owned())
 }
 
-fn discover_mise_files(root: &Path, mise_env: Option<&str>) -> Vec<String> {
-    let mut files: Vec<String> = ROOT_MISE_FILES
-        .iter()
-        .filter(|rel| root.join(rel).is_file())
-        .map(|rel| (*rel).to_string())
-        .collect();
-    if let Some(envs) = mise_env {
-        for name in envs.split(',').map(str::trim).filter(|s| {
+/// mise config and lock files that `mise install` reads, as repo-relative paths.
+struct MiseFiles {
+    files: Vec<String>,
+    /// The root declares `monorepo_root = true` and at least one config root has a config file,
+    /// so the install step must run `mise install --monorepo`.
+    monorepo: bool,
+}
+
+fn mise_file_candidates(mise_env: Option<&str>) -> Vec<String> {
+    let envs: Vec<&str> = mise_env
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| {
             !s.is_empty()
                 && *s != "local"
                 && !s.contains("..")
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        }) {
-            for rel in [
-                format!("mise.{name}.toml"),
-                format!(".mise.{name}.toml"),
-                format!("mise/config.{name}.toml"),
-                format!(".mise/config.{name}.toml"),
-                format!(".config/mise.{name}.toml"),
-                format!(".config/mise/config.{name}.toml"),
-            ] {
-                if root.join(&rel).is_file() && !files.contains(&rel) {
+        })
+        .collect();
+    let mut names: Vec<String> = MISE_CONFIG_FILES.iter().map(|s| (*s).to_string()).collect();
+    names.extend(MISE_CONFIG_DIRS.iter().map(|dir| format!("{dir}mise.lock")));
+    for name in envs {
+        names.extend([
+            format!("mise.{name}.toml"),
+            format!(".mise.{name}.toml"),
+            format!("mise/config.{name}.toml"),
+            format!(".mise/config.{name}.toml"),
+            format!(".config/mise.{name}.toml"),
+            format!(".config/mise/config.{name}.toml"),
+        ]);
+        names.extend(
+            MISE_CONFIG_DIRS
+                .iter()
+                .map(|dir| format!("{dir}mise.{name}.lock")),
+        );
+    }
+    names
+}
+
+fn discover_mise_files(root: &Path, mise_env: Option<&str>) -> MiseFiles {
+    let candidates = mise_file_candidates(mise_env);
+    let existing_in = |dir: &str| -> Vec<String> {
+        candidates
+            .iter()
+            .map(|name| {
+                if dir.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{dir}/{name}")
+                }
+            })
+            .filter(|rel| root.join(rel).is_file())
+            .collect()
+    };
+    let mut files = existing_in("");
+
+    // `[monorepo]` may live in any root config file; take the union so the copy is never short.
+    // mise itself decides which roots to install from (`mise install --monorepo`).
+    let mut is_monorepo = false;
+    let mut patterns: Vec<String> = Vec::new();
+    for rel in files.iter().filter(|rel| rel.ends_with(".toml")) {
+        let Ok(doc) = fs::read_to_string(root.join(rel))
+            .map_err(|_| ())
+            .and_then(|raw| raw.parse::<toml::Table>().map_err(|_| ()))
+        else {
+            continue;
+        };
+        is_monorepo |= doc.get("monorepo_root").and_then(toml::Value::as_bool) == Some(true);
+        let roots = doc
+            .get("monorepo")
+            .and_then(|m| m.get("config_roots"))
+            .and_then(toml::Value::as_array);
+        for pat in roots.into_iter().flatten().filter_map(toml::Value::as_str) {
+            if !patterns.iter().any(|p| p == pat) {
+                patterns.push(pat.to_string());
+            }
+        }
+    }
+
+    let mut monorepo = false;
+    if is_monorepo {
+        for dir in patterns
+            .iter()
+            .flat_map(|pat| expand_config_root(root, pat))
+        {
+            for rel in existing_in(&dir) {
+                if !files.contains(&rel) {
+                    monorepo |= !rel.ends_with(".lock");
                     files.push(rel);
                 }
             }
         }
     }
-    files
+    MiseFiles { files, monorepo }
+}
+
+/// Expands one `[monorepo].config_roots` entry the way mise does: a relative path whose segments may
+/// use `*` (single level only; `**` and paths leaving the repo are rejected by mise and skipped here).
+fn expand_config_root(root: &Path, pattern: &str) -> Vec<String> {
+    let parts: Vec<&str> = pattern
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    if pattern.starts_with('/')
+        || parts.is_empty()
+        || parts.iter().any(|p| *p == ".." || p.contains("**"))
+    {
+        return Vec::new();
+    }
+    let mut dirs = vec![String::new()];
+    for part in parts {
+        let mut next = Vec::new();
+        for dir in &dirs {
+            let join = |name: &str| {
+                if dir.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{dir}/{name}")
+                }
+            };
+            if part.contains(['*', '?']) {
+                let Ok(entries) = fs::read_dir(root.join(dir)) else {
+                    continue;
+                };
+                let mut matched: Vec<String> = entries
+                    .flatten()
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|name| mise::glob_match(part, name))
+                    .map(|name| join(&name))
+                    .filter(|rel| root.join(rel).is_dir())
+                    .collect();
+                matched.sort();
+                next.extend(matched);
+            } else if root.join(dir).join(part).is_dir() {
+                next.push(join(part));
+            }
+        }
+        dirs = next;
+    }
+    dirs
 }
 
 fn optional_copy_glob(rel: &str) -> String {
@@ -406,7 +522,7 @@ fn synthesize_dockerfile(
     outputs: &[String],
     nonce: Option<u128>,
     workspace_hash: u64,
-    mise_files: &[String],
+    mise_files: &MiseFiles,
 ) -> Res<String> {
     let (mut df, base_stage) = if let Some(path) = &config.image.dockerfile {
         let raw = fs::read_to_string(root.join(path))?;
@@ -493,13 +609,17 @@ fn synthesize_dockerfile(
         || root.join("mise.lock").exists(),
         |v| !matches!(v.as_str(), "0" | "false"),
     );
-    let install_cmd = if locked {
-        "mise install --locked"
-    } else {
-        "mise install"
-    };
+    let install_cmd = format!(
+        "mise install{}{}",
+        if locked { " --locked" } else { "" },
+        if mise_files.monorepo {
+            " --monorepo"
+        } else {
+            ""
+        }
+    );
 
-    if mise_files.is_empty() {
+    if mise_files.files.is_empty() {
         writeln!(df, "COPY . .")?;
         writeln!(
             df,
@@ -507,7 +627,7 @@ fn synthesize_dockerfile(
             install_mounts.join(" \\\n    ")
         )?;
     } else {
-        writeln!(df, "{}", optional_copy_parents(mise_files))?;
+        writeln!(df, "{}", optional_copy_parents(&mise_files.files))?;
         writeln!(
             df,
             "RUN {} \\\n    {install_cmd}",
@@ -742,7 +862,10 @@ mod tests {
         let config = sample_config();
         let root = Path::new("/nonexistent-mise-buildx");
         let run_cmd = format_run_cmd("check", &["--all".into()], true);
-        let mise_files = vec!["mise.toml".into(), "mise.lock".into()];
+        let mise_files = MiseFiles {
+            files: vec!["mise.toml".into(), "mise.lock".into()],
+            monorepo: false,
+        };
         let df = synthesize_dockerfile(&config, root, &run_cmd, &[], Some(42), 0x1234, &mise_files)
             .unwrap();
 
@@ -774,6 +897,10 @@ mod tests {
         let config = sample_config();
         let root = Path::new("/nonexistent-mise-buildx");
         let run_cmd = format_run_cmd("build", &[], false);
+        let no_files = MiseFiles {
+            files: vec![],
+            monorepo: false,
+        };
         let df_out = synthesize_dockerfile(
             &config,
             root,
@@ -781,7 +908,7 @@ mod tests {
             &["dist/*.bin".into()],
             None,
             0xabcd,
-            &[],
+            &no_files,
         )
         .unwrap();
         assert!(df_out.contains("FROM scratch AS mise_buildx_artifacts"));
@@ -789,7 +916,8 @@ mod tests {
 
         let exec_cmd = format_exec_cmd(&["sh".into(), "-c".into(), "echo one\necho two\\".into()]);
         let df_exec =
-            synthesize_dockerfile(&config, root, &exec_cmd, &[], Some(7), 0xabcd, &[]).unwrap();
+            synthesize_dockerfile(&config, root, &exec_cmd, &[], Some(7), 0xabcd, &no_files)
+                .unwrap();
         assert!(df_exec.contains(
             "<<'MISE_BUILDX_EOF'\nmise exec -- 'sh' '-c' 'echo one\necho two\\'\nMISE_BUILDX_EOF"
         ));
@@ -827,8 +955,99 @@ mod tests {
         fs::write(dir.join(".config/mise/config.toml"), "").unwrap();
         fs::write(dir.join("mise.ci.toml"), "").unwrap();
         fs::write(dir.join("mise.local.toml"), "").unwrap();
-        let files = discover_mise_files(&dir, Some("ci,local"));
-        assert_eq!(files, [".config/mise/config.toml", "mise.ci.toml"]);
+        let found = discover_mise_files(&dir, Some("ci,local"));
+        assert_eq!(found.files, [".config/mise/config.toml", "mise.ci.toml"]);
+        assert!(!found.monorepo);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copies_monorepo_config_roots_and_installs_them_before_the_source() {
+        let dir = env::temp_dir().join(format!("mbx-monorepo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let write = |rel: &str, body: &str| {
+            let path = dir.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        };
+        write(
+            "mise.toml",
+            "monorepo_root = true\n[monorepo]\n\
+             config_roots = ['cases/*', 'tools/x', 'missing', '../outside', 'deep/**']\n\
+             [tools]\njq = '1.7.1'\n",
+        );
+        write("mise.lock", "");
+        write("cases/a/mise.toml", "[tools]\npython = '3.12'\n");
+        write("cases/a/mise.lock", "");
+        write("cases/a/mise.local.toml", "[tools]\nnode = '24'\n");
+        write("cases/a/nested/mise.toml", "[tools]\nruby = '3'\n");
+        write("cases/.hidden/.config/mise.toml", "[tools]\nuv = '0.9'\n");
+        write("cases/.hidden/.config/mise.lock", "");
+        write("cases/b/mise.ci.toml", "[tools]\ngo = '1'\n");
+        fs::create_dir_all(dir.join("cases/empty")).unwrap();
+        write("cases/not-a-dir", "");
+        write("tools/x/.tool-versions", "shellcheck 0.10.0\n");
+        write("deep/y/mise.toml", "[tools]\nzig = '0.13'\n");
+        write("other/mise.toml", "[tools]\nbun = '1'\n");
+
+        let found = discover_mise_files(&dir, Some("ci"));
+        assert_eq!(
+            found.files,
+            [
+                "mise.toml",
+                "mise.lock",
+                "cases/.hidden/.config/mise.toml",
+                "cases/.hidden/.config/mise.lock",
+                "cases/a/mise.toml",
+                "cases/a/mise.lock",
+                "cases/b/mise.ci.toml",
+                "tools/x/.tool-versions",
+            ]
+        );
+        assert!(found.monorepo);
+        let without_env = discover_mise_files(&dir, None);
+        assert!(!without_env
+            .files
+            .contains(&"cases/b/mise.ci.toml".to_string()));
+
+        let df = synthesize_dockerfile(
+            &Config::default(),
+            &dir,
+            &format_run_cmd("//cases/a:test", &[], false),
+            &[],
+            None,
+            0,
+            &found,
+        )
+        .unwrap();
+        assert!(df.contains("\"[c]ases/a/mise.toml\", \"[c]ases/a/mise.lock\""));
+        let install = df.find("    mise install --locked --monorepo\n").unwrap();
+        assert!(install > df.find("COPY --parents").unwrap());
+        assert!(install < df.find("COPY . .").unwrap());
+
+        // Without `monorepo_root = true`, config_roots is not a monorepo and nothing below the root is copied.
+        write(
+            "mise.toml",
+            "[monorepo]\nconfig_roots = ['cases/*']\n[tools]\njq = '1.7.1'\n",
+        );
+        let plain = discover_mise_files(&dir, None);
+        assert_eq!(plain.files, ["mise.toml", "mise.lock"]);
+        assert!(!plain.monorepo);
+
+        // A monorepo whose roots hold only lockfiles has nothing for `--monorepo` to install.
+        write(
+            "mise.toml",
+            "monorepo_root = true\n[monorepo]\nconfig_roots = ['cases/*']\n",
+        );
+        fs::remove_file(dir.join("cases/a/mise.toml")).unwrap();
+        fs::remove_dir_all(dir.join("cases/.hidden")).unwrap();
+        fs::remove_file(dir.join("cases/b/mise.ci.toml")).unwrap();
+        let locks_only = discover_mise_files(&dir, None);
+        assert_eq!(
+            locks_only.files,
+            ["mise.toml", "mise.lock", "cases/a/mise.lock"]
+        );
+        assert!(!locks_only.monorepo);
         let _ = fs::remove_dir_all(&dir);
     }
 
