@@ -28,6 +28,7 @@ const EXTRACT_SH: &str = r#"rm -rf /mise-buildx-out && mkdir -p /mise-buildx-out
 #[derive(Parser)]
 #[command(
     name = "mise-buildx",
+    version,
     about = "Run mise tasks and commands on Docker Buildx"
 )]
 struct Cli {
