@@ -66,6 +66,13 @@ Config primitives:
 4. **`[secrets.<id>]`** — BuildKit secrets (never baked into image layers):
    - `{ env = "VAR_NAME" }` — forwards host env var `VAR_NAME` and mounts it directly into `RUN` via `--mount=type=secret,id=<id>,env=VAR_NAME`.
    - `{ file = "path", target = "/..." }` — forwards host file `path` and mounts it at `target` (optional; defaults to `/run/secrets/<id>`).
+   - Environment variables in `file`: `$NAME` and `${NAME}` (same name rules as other env vars, no other shell syntax) expand to the host value before the path is used, so a repo config can point at a machine-specific file. If any referenced variable is unset or empty, that secret is skipped entirely (no `--mount=type=secret` and no `--secret`) with a `mise-buildx: secrets.<id> skipped: <NAME> is not set` line on stderr, leaving other machines' builds unchanged:
+
+     ```toml
+     [secrets.debug_keystore]
+     file = "${WIRELESSWIKI_DEBUG_KEYSTORE}"
+     target = "/root/debug.keystore"
+     ```
 5. **`ignore_outputs = [...]`** — optional top-level list of glob patterns (e.g. `["**/node_modules", "**/node_modules/**", "**/.venv", "**/.venv/**"]`) skipped during automatic `mise` output discovery.
 
 ## How Outputs Work
