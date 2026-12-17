@@ -38,6 +38,7 @@ mise-buildx exec -- cargo test -p my-crate
 ## CLI
 
 - `mise-buildx init [--force]` — writes a commented `mise-buildx.toml` template in the project root (or updates `.mise-buildx.toml` if that variant is already in use).
+- `mise-buildx doctor [--builder <name>]` — inspects the selected builder's `org.mobyproject.buildkit.worker.network` label and warns when it is `host` (shared loopback across concurrent builds). `run`/`exec` also perform this check before building and warn without failing.
 - `mise-buildx exec [OPTIONS] -- <command> [<args>...]` (alias `x`) — runs a one-shot command via `mise exec -- ...` without defining a task. Supports `--builder`, `--force`, `--no-cache`, `--outputs <path>`, `--progress`, and `--dry-run`.
 - `mise-buildx run [OPTIONS] <task> [-- <task-args>...]`
   - `--builder <name>` — overrides `BUILDX_BUILDER` and `mise-buildx.local.toml`'s `builder` (omits `--builder` if unset so Docker uses its active default).
@@ -77,10 +78,13 @@ Before building, `mise-buildx` runs `mise tasks info --json <task>` and recursiv
 ## Buildx Deployment Requirements
 
 - Docker with `docker buildx` (BuildKit v0.10+).
-- For artifact extraction (`--output type=local,dest=.`) and persistent remote caches, use a `docker-container` or `remote` Buildx builder:
+- For artifact extraction (`--output type=local,dest=.`) and persistent remote caches, use a `docker-container` or `remote` Buildx builder. **Always pass `--oci-worker-net=bridge`** so each `RUN` gets its own network namespace with NAT; otherwise BuildKit's default `auto` can select `host` and make every concurrent build share the buildkitd container's `127.0.0.1` loopback:
   ```sh
-  docker buildx create --name my-builder --driver docker-container --config buildkitd.toml --bootstrap
+  docker buildx create --name my-builder --driver docker-container \
+    --buildkitd-flags '--oci-worker-net=bridge' --config buildkitd.toml --bootstrap
   ```
+  With `host`, fixed localhost ports collide across concurrent builds (for example sccache's default `127.0.0.1:4226`, causing cross-build `Failed to write dep-info` or missing `.rlib` artifacts). Bridge mode reports `org.mobyproject.buildkit.worker.network: cni` on BuildKit v0.35 (not `host`); verify with `docker buildx inspect my-builder | grep worker.network` or `mise-buildx doctor --builder my-builder`. `mise-buildx run`/`exec` also warn (without failing) before building when the selected builder reports `host`.
+- **sccache on an already-host-network builder:** add `SCCACHE_SERVER_UDS = "/tmp/sccache.sock"` under `[env]` (also commented in `mise-buildx init`'s template) so each `RUN` uses a per-container Unix socket instead of the shared loopback port. Prefer bridge mode for full isolation of sccache, dev servers, mock servers, and debug ports.
 - For remote builders over SSH/TCP, create a Docker context (`docker context create ...`) and attach a `docker-container` builder to it.
 - Keep `.dockerignore` tidy (exclude `.git`, `target/`, `node_modules/`, etc.) so build context transfer stays fast.
 - **Recommended BuildKit GC (`buildkitd.toml`)**: BuildKit's `[[worker.oci.gcpolicy]]` entries override worker-level limits, and policies with `keepDuration` will not prune recently used caches even under disk pressure. Always finish with an **unconditional catch-all policy (no `keepDuration`)** specifying `reservedSpace`, `maxUsedSpace`, and `minFreeSpace` so active builds cannot fill the host disk:

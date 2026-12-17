@@ -43,6 +43,7 @@ enum Cmd {
     Run(RunArgs),
     #[command(visible_alias = "x")]
     Exec(ExecArgs),
+    Doctor(DoctorArgs),
 }
 
 #[derive(Args)]
@@ -78,6 +79,12 @@ struct ExecArgs {
     common: CommonArgs,
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<String>,
+}
+
+#[derive(Args)]
+struct DoctorArgs {
+    #[arg(long)]
+    builder: Option<String>,
 }
 
 struct TmpDir(PathBuf);
@@ -147,6 +154,17 @@ fn run() -> Res<u8> {
             let mise_cmd = format_exec_cmd(&exec_args.command);
             exec_build(&config, &root, &exec_args.common, &outputs, &mise_cmd)
         }
+        Cmd::Doctor(doctor_args) => {
+            let config = Config::load(&root)?;
+            let env_builder = env_builder_name();
+            let builder = doctor_args
+                .builder
+                .as_deref()
+                .or(env_builder.as_deref())
+                .or(config.builder.as_deref());
+            doctor(builder);
+            Ok(0)
+        }
     }
 }
 
@@ -204,7 +222,8 @@ fn exec_build(
         ws_hash,
         &mise_files,
     )?;
-    let env_builder = env::var("BUILDX_BUILDER").ok().filter(|s| !s.is_empty());
+    let env_builder = env_builder_name();
+    let builder = resolve_builder(common, env_builder.as_deref(), config);
     let (df_arg, _tmp_dir) = match (&config.image.dockerignore, common.dry_run) {
         (Some(ignore_file), true) => (
             format!("<temp Dockerfile with dockerignore={ignore_file}>"),
@@ -243,6 +262,11 @@ fn exec_build(
             quoted_args.join(" ")
         );
         return Ok(0);
+    }
+    if let Ok(networks) = inspect_builder_networks(builder) {
+        if let Some(warning) = host_network_warning(builder, &networks) {
+            eprintln!("mise-buildx: {warning}");
+        }
     }
     let mut cmd = Command::new("docker");
     cmd.args(&args).current_dir(root);
@@ -547,12 +571,7 @@ fn docker_args(
 ) -> Vec<String> {
     let mut args = vec!["buildx".into(), "build".into()];
     let mut push_kv = |flag: &str, val: String| args.extend([flag.into(), val]);
-    if let Some(builder) = common
-        .builder
-        .as_deref()
-        .or(env_builder)
-        .or(config.builder.as_deref())
-    {
+    if let Some(builder) = resolve_builder(common, env_builder, config) {
         push_kv("--builder", builder.into());
     }
     push_kv("--progress", common.progress.clone());
@@ -596,6 +615,107 @@ fn escape_env(value: &str) -> String {
 
 fn sh_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn env_builder_name() -> Option<String> {
+    env::var("BUILDX_BUILDER").ok().filter(|s| !s.is_empty())
+}
+
+fn resolve_builder<'a>(
+    common: &'a CommonArgs,
+    env_builder: Option<&'a str>,
+    config: &'a Config,
+) -> Option<&'a str> {
+    common
+        .builder
+        .as_deref()
+        .or(env_builder)
+        .or(config.builder.as_deref())
+}
+
+fn parse_worker_networks(inspect_output: &str) -> Vec<String> {
+    const KEY: &str = "org.mobyproject.buildkit.worker.network:";
+    let mut networks = Vec::new();
+    for line in inspect_output.lines() {
+        if let Some((_, value)) = line.split_once(KEY) {
+            let value = value.trim();
+            if !value.is_empty() && !networks.iter().any(|n| n == value) {
+                networks.push(value.to_string());
+            }
+        }
+    }
+    networks
+}
+
+fn inspect_builder_networks(builder: Option<&str>) -> Result<Vec<String>, String> {
+    let mut cmd = Command::new("docker");
+    cmd.args(["buildx", "inspect"]);
+    if let Some(builder) = builder {
+        cmd.arg(builder);
+    }
+    let output = cmd
+        .output()
+        .map_err(|err| format!("failed to run docker: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = stderr.trim();
+        return Err(if message.is_empty() {
+            format!("docker buildx inspect exited with {}", output.status)
+        } else {
+            message.to_string()
+        });
+    }
+    Ok(parse_worker_networks(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+fn host_network_warning(builder: Option<&str>, networks: &[String]) -> Option<String> {
+    if !networks.iter().any(|n| n.eq_ignore_ascii_case("host")) {
+        return None;
+    }
+    let who = builder.map_or_else(
+        || "the active builder".to_string(),
+        |b| format!("builder \"{b}\""),
+    );
+    Some(format!(
+        "warning: {who} uses BuildKit worker network \"host\".\n\
+         Every RUN step shares the buildkitd network namespace, including 127.0.0.1, so concurrent\n\
+         builds can reach each other's fixed localhost ports (for example sccache on 127.0.0.1:4226).\n\
+         Recreate the builder with --buildkitd-flags '--oci-worker-net=bridge' to give each RUN its\n\
+         own network namespace with NAT (BuildKit reports the label as \"cni\", not \"host\").\n\
+         For sccache, also set SCCACHE_SERVER_UDS=/tmp/sccache.sock in [env] as a per-RUN socket."
+    ))
+}
+
+fn doctor(builder: Option<&str>) {
+    let label = builder.unwrap_or("(active default)");
+    match inspect_builder_networks(builder) {
+        Ok(networks) => {
+            let shown = if networks.is_empty() {
+                "(no worker network label reported)".to_string()
+            } else {
+                networks.join(", ")
+            };
+            println!("Builder: {label}");
+            println!("Worker network: {shown}");
+            match host_network_warning(builder, &networks) {
+                Some(warning) => eprintln!("mise-buildx: {warning}"),
+                None if !networks.is_empty() => {
+                    println!("OK: worker network is not \"host\"; RUN steps are network-isolated.");
+                }
+                None => {
+                    println!(
+                        "Unknown: no worker network label; run `docker buildx inspect --bootstrap <builder>` to populate labels."
+                    );
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("mise-buildx: could not inspect builder {label}: {err}");
+            eprintln!("mise-buildx: check `docker buildx ls` and the builder name/context.");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -760,6 +880,43 @@ mod tests {
                 assert_eq!(exec_args.command, ["cargo", "build", "--release"]);
             }
             _ => panic!("expected exec subcommand"),
+        }
+    }
+
+    #[test]
+    fn detects_host_worker_network_and_formats_warning() {
+        let host_output = "Nodes:\n org.mobyproject.buildkit.worker.network:          host\n";
+        let networks = parse_worker_networks(host_output);
+        assert_eq!(networks, ["host"]);
+        let warning = host_network_warning(Some("p18-build"), &networks).unwrap();
+        assert!(warning.contains("builder \"p18-build\""));
+        assert!(warning.contains("--oci-worker-net=bridge"));
+        assert!(warning.contains("127.0.0.1:4226"));
+        assert!(warning.contains("SCCACHE_SERVER_UDS=/tmp/sccache.sock"));
+
+        let cni = parse_worker_networks(" org.mobyproject.buildkit.worker.network: cni\n");
+        assert_eq!(cni, ["cni"]);
+        assert_eq!(host_network_warning(Some("b"), &cni), None);
+
+        let mixed = parse_worker_networks(
+            " org.mobyproject.buildkit.worker.network: cni\n\
+             org.mobyproject.buildkit.worker.network: host\n\
+             org.mobyproject.buildkit.worker.network: host\n",
+        );
+        assert_eq!(mixed, ["cni", "host"]);
+        assert!(host_network_warning(None, &mixed)
+            .unwrap()
+            .contains("the active builder"));
+        assert_eq!(host_network_warning(None, &[]), None);
+    }
+
+    #[test]
+    fn parses_doctor_subcommand() {
+        let parsed =
+            Cli::try_parse_from(["mise-buildx", "doctor", "--builder", "p18-build"]).unwrap();
+        match parsed.cmd {
+            Cmd::Doctor(args) => assert_eq!(args.builder.as_deref(), Some("p18-build")),
+            _ => panic!("expected doctor subcommand"),
         }
     }
 }

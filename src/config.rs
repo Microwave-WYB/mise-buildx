@@ -25,6 +25,10 @@ from = "debian:trixie-slim" # or: dockerfile = "Dockerfile.ci", target = "ci", d
 # target  = { target = "/work/target",   scope = "workspace", sharing = "locked" }
 # [env]
 # CARGO_TERM_COLOR = "always"
+# sccache binds 127.0.0.1:4226 by default; on a "host" worker network concurrent builds share
+# that loopback. Prefer creating the builder with --oci-worker-net=bridge, or uncomment this
+# per-RUN Unix socket workaround:
+# SCCACHE_SERVER_UDS = "/tmp/sccache.sock"
 # [secrets] # env mounts directly as env var; file mounts at target (default /run/secrets/<id>)
 # npm_token = { env = "NPM_TOKEN" }
 # netrc = { file = "~/.netrc", target = "/root/.netrc" }
@@ -260,6 +264,12 @@ B = "3"
             .replace("# [caches]", "[caches]")
             .replace("# cargo ", "cargo ");
         assert!(Config::parse_and_merge(Some(&uncommented), None).is_ok());
+        assert!(INIT_TEMPLATE.contains("# SCCACHE_SERVER_UDS = \"/tmp/sccache.sock\""));
+        let with_sccache_uds = INIT_TEMPLATE
+            .replace("# [env]", "[env]")
+            .replace("# SCCACHE_SERVER_UDS", "SCCACHE_SERVER_UDS");
+        let config = Config::parse_and_merge(Some(&with_sccache_uds), None).unwrap();
+        assert_eq!(config.env["SCCACHE_SERVER_UDS"], "/tmp/sccache.sock");
     }
 
     #[test]
