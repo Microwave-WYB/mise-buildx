@@ -2,7 +2,10 @@ mod config;
 mod mise;
 
 use clap::{Args, Parser, Subcommand};
-use config::{fnv1a64, resolve_secrets, Config, Res, ResolvedSecret, DEFAULT_IMAGE, INIT_TEMPLATE};
+use config::{
+    fnv1a64, resolve_secrets, Config, Layer, Res, ResolvedSecret, Sharing, DEFAULT_IMAGE,
+    INIT_TEMPLATE,
+};
 use std::collections::BTreeMap;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,6 +16,11 @@ const MISE_SHA256_X64_MUSL: &str =
     "8fcf2b2397c9b01c3d1ebd3af93cd1eef100f40d19d8d0c4a3c3e3c80de79a10";
 const MISE_SHA256_ARM64_MUSL: &str =
     "2f5c21a6bd097808710a686964959ab9517057518e14d531e319bcf17e230821";
+const MISE_DATA_CACHE_ID: &str = "mise-buildx-mise-data";
+/// `mise install` and `mise run` mount MISE_DATA_DIR with the same mode, so a
+/// running build never forces a concurrent install onto an empty cache copy.
+/// mise serializes concurrent installs of one tool version with its own locks.
+const MISE_DATA_SHARING: Sharing = Sharing::Shared;
 const ROOT_MISE_FILES: &[&str] = &[
     "mise.toml",
     ".mise.toml",
@@ -449,10 +457,7 @@ fn synthesize_dockerfile(
         (default_base, "mise_buildx_base".into())
     };
 
-    let data_dir = config
-        .env
-        .get("MISE_DATA_DIR")
-        .map_or("/opt/mise-data", |s| s);
+    let data_dir = config.mise_data_dir();
     writeln!(
         df,
         "\nFROM {base_stage} AS mise_buildx_runner\nWORKDIR /work"
@@ -486,21 +491,24 @@ fn synthesize_dockerfile(
         secret_mounts.push(mount);
     }
 
-    let mut install_mounts = Vec::new();
-    if !has_custom_data_dir {
-        install_mounts.push(format!(
-            "--mount=type=cache,id=mise-buildx-mise-data,target={data_dir},sharing=locked"
-        ));
-    }
-    for (name, cache) in &config.caches {
-        if cache.scope != "workspace" {
-            let id = cache.id(name, workspace_hash);
-            install_mounts.push(format!(
-                "--mount=type=cache,id={id},target={},sharing=locked",
-                cache.target
-            ));
-        }
-    }
+    let cache_mounts = |layer: Layer| -> Vec<String> {
+        let data_mount = (!has_custom_data_dir).then(|| {
+            format!(
+                "--mount=type=cache,id={MISE_DATA_CACHE_ID},target={data_dir},sharing={}",
+                MISE_DATA_SHARING.as_str()
+            )
+        });
+        data_mount
+            .into_iter()
+            .chain(
+                config
+                    .caches
+                    .iter()
+                    .filter_map(|(name, cache)| cache.mount(name, workspace_hash, layer)),
+            )
+            .collect()
+    };
+    let mut install_mounts = cache_mounts(Layer::Install);
     install_mounts.extend(secret_mounts.iter().cloned());
 
     let locked = config.env.get("MISE_LOCKED").map_or_else(
@@ -534,19 +542,7 @@ fn synthesize_dockerfile(
         writeln!(df, "ARG MISE_BUILDX_NONCE={nonce_val}")?;
     }
 
-    let mut run_mounts = Vec::new();
-    if !has_custom_data_dir {
-        run_mounts.push(format!(
-            "--mount=type=cache,id=mise-buildx-mise-data,target={data_dir},sharing=shared"
-        ));
-    }
-    for (name, cache) in &config.caches {
-        let id = cache.id(name, workspace_hash);
-        run_mounts.push(format!(
-            "--mount=type=cache,id={id},target={},sharing={}",
-            cache.target, cache.sharing
-        ));
-    }
+    let mut run_mounts = cache_mounts(Layer::Run);
     run_mounts.extend(secret_mounts);
 
     let mut run_cmd = mise_cmd.to_string();
@@ -794,18 +790,139 @@ mod tests {
         assert!(df.contains("ENV MISE_TRUSTED_CONFIG_PATHS=/work"));
         assert!(df.contains("COPY --parents [\"[m]ise.toml\", \"[m]ise.lock\", \"./\"]\nRUN "));
         assert!(df.contains("    mise install\nCOPY . .\nARG MISE_BUILDX_NONCE=42\n"));
-        assert!(df.contains(
-            "--mount=type=cache,id=mise-buildx-mise-data,target=/opt/mise-data,sharing=locked"
-        ));
-        assert!(df.contains(
-            "--mount=type=cache,id=mise-buildx-mise-data,target=/opt/mise-data,sharing=shared"
-        ));
+        assert_eq!(
+            df.matches(
+                "--mount=type=cache,id=mise-buildx-mise-data,target=/opt/mise-data,sharing=shared"
+            )
+            .count(),
+            2
+        );
+        assert!(!df.contains("sharing=locked"));
         assert!(df.contains("--mount=type=secret,id=tok,env=TOK"));
         assert!(df.contains("--mount=type=secret,id=rc,target=/root/.rc"));
         assert!(df.contains("--mount=type=secret,id=def,target=/run/secrets/def"));
         assert!(df
             .contains("<<'MISE_BUILDX_EOF'\nmise run --force 'check' -- '--all'\nMISE_BUILDX_EOF"));
         assert!(!df.contains("mise_buildx_artifacts"));
+    }
+
+    /// Splits the generated Dockerfile into the cache mounts of the `mise install`
+    /// RUN and of the task RUN, as `(id, sharing, readonly)` triples.
+    fn cache_mounts_by_layer(df: &str) -> [Vec<(String, String, bool)>; 2] {
+        let parse = |block: &str| {
+            block
+                .split_whitespace()
+                .filter_map(|word| word.strip_prefix("--mount=type=cache,"))
+                .map(|opts| {
+                    let field = |key: &str| {
+                        opts.split(',')
+                            .find_map(|kv| kv.strip_prefix(key))
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    (
+                        field("id="),
+                        field("sharing="),
+                        opts.split(',').any(|kv| kv == "ro"),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let (install, run) = df.split_once("mise install").expect("install RUN present");
+        let install = install.rsplit_once("RUN ").unwrap().1;
+        [parse(install), parse(run)]
+    }
+
+    fn mounts_for(source: &str) -> [Vec<(String, String, bool)>; 2] {
+        let config = Config::parse_and_merge(Some(source), None).unwrap();
+        let df = synthesize_dockerfile(
+            &ctx(&config, &resolved_of(&config), Path::new("/nonexistent")),
+            "mise run 'x'",
+            &[],
+            None,
+            0xfeed,
+            &["mise.toml".into()],
+        )
+        .unwrap();
+        cache_mounts_by_layer(&df)
+    }
+
+    #[test]
+    fn cache_id_uses_one_sharing_mode_across_install_and_run() {
+        let [install, run] = mounts_for(
+            "[caches.cargo]\ntarget='/cache/cargo'\nenv='CARGO_HOME'\n\
+             [caches.rustup]\ntarget='/cache/rustup'\nsharing='locked'\n\
+             [caches.uv]\ntarget='/cache/uv'\nsharing='private'\n\
+             [caches.samples]\ntarget='/samples'\nreadonly=true\n\
+             [caches.sccache]\ntarget='/cache/sccache'\ninstall=false\n\
+             [caches.target]\ntarget='/work/target'\nscope='workspace'\nsharing='locked'\n\
+             [caches.tw]\ntarget='/cache/tw'\nscope='workspace'\ninstall=true",
+        );
+        let mut seen = BTreeMap::new();
+        for (id, sharing, _) in install.iter().chain(&run) {
+            let first = seen.entry(id.clone()).or_insert_with(|| sharing.clone());
+            assert_eq!(first, sharing, "{id} mixes sharing modes");
+        }
+        let ids = |mounts: &[(String, String, bool)]| {
+            mounts.iter().map(|m| m.0.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(&install),
+            [
+                "mise-buildx-mise-data",
+                "mise-buildx-cargo",
+                "mise-buildx-rustup",
+                "mise-buildx-tw-000000000000feed",
+                "mise-buildx-uv",
+            ]
+        );
+        assert_eq!(run.len(), 8);
+        assert_eq!(seen["mise-buildx-rustup"], "locked");
+        assert_eq!(seen["mise-buildx-uv"], "private");
+        assert_eq!(seen["mise-buildx-mise-data"], "shared");
+        assert!(install.iter().all(|m| !m.2));
+        assert_eq!(
+            run.iter()
+                .filter(|m| m.2)
+                .map(|m| m.0.as_str())
+                .collect::<Vec<_>>(),
+            ["mise-buildx-samples"]
+        );
+    }
+
+    #[test]
+    fn readonly_cache_mounts_ro_shared_in_run_only() {
+        let config = Config::parse_and_merge(
+            Some("[caches.samples]\ntarget='/samples'\nreadonly=true"),
+            None,
+        )
+        .unwrap();
+        let df = synthesize_dockerfile(
+            &ctx(&config, &resolved_of(&config), Path::new("/nonexistent")),
+            "mise run 'x'",
+            &[],
+            None,
+            0,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            df.matches(
+                "--mount=type=cache,id=mise-buildx-samples,target=/samples,sharing=shared,ro"
+            )
+            .count(),
+            1
+        );
+        let [install, _] = cache_mounts_by_layer(&df);
+        assert!(install.iter().all(|m| m.0 != "mise-buildx-samples"));
+    }
+
+    #[test]
+    fn custom_mise_data_cache_keeps_its_sharing_in_both_layers() {
+        let [install, run] = mounts_for("[caches.data]\ntarget='/opt/mise-data'\nsharing='locked'");
+        let data = ("mise-buildx-data".to_string(), "locked".to_string(), false);
+        assert_eq!(install, [data.clone()]);
+        assert_eq!(run, [data]);
     }
 
     #[test]
