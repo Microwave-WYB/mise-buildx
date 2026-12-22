@@ -5,6 +5,7 @@ use std::{error::Error, fs, path::Path};
 pub type Res<T> = Result<T, Box<dyn Error>>;
 
 pub const DEFAULT_IMAGE: &str = "debian:trixie-slim";
+pub const DEFAULT_MISE_DATA_DIR: &str = "/opt/mise-data";
 
 pub const INIT_TEMPLATE: &str = r#"# mise-buildx.toml (or .mise-buildx.toml); put personal `builder = "..."` in gitignored `mise-buildx.local.toml`
 # Skip discovered task outputs matching these globs (explicit `--outputs` are never filtered):
@@ -15,6 +16,8 @@ from = "debian:trixie-slim" # or: dockerfile = "Dockerfile.ci", target = "ci", d
 
 # BuildKit caches — scope: "shared" | "workspace"; sharing: "shared" | "locked" | "private"
 # Optional `env` sets ENV <var>="<target>" in the container (unless overridden by mise.toml [env]).
+# `install` (default: true for scope "shared") also mounts the cache into the `mise install` layer;
+# `readonly = true` mounts it read-only in RUN only (data sets other builds must not change).
 # [caches]
 # cargo   = { target = "/cache/cargo",   env = "CARGO_HOME" }
 # rustup  = { target = "/cache/rustup",  env = "RUSTUP_HOME" }
@@ -23,6 +26,7 @@ from = "debian:trixie-slim" # or: dockerfile = "Dockerfile.ci", target = "ci", d
 # npm     = { target = "/cache/npm",     env = "NPM_CONFIG_CACHE" }
 # gradle  = { target = "/cache/gradle",  env = "GRADLE_USER_HOME" }
 # target  = { target = "/work/target",   scope = "workspace", sharing = "locked" }
+# samples = { target = "/samples",       readonly = true }
 # [env]
 # CARGO_TERM_COLOR = "always"
 # sccache binds 127.0.0.1:4226 by default; on a "host" worker network concurrent builds share
@@ -35,7 +39,7 @@ from = "debian:trixie-slim" # or: dockerfile = "Dockerfile.ci", target = "ci", d
 # debug_keystore = { file = "${WIRELESSWIKI_DEBUG_KEYSTORE}", target = "/root/debug.keystore" } # skipped when the var is unset
 "#;
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Config {
     pub builder: Option<String>,
     pub workspace_key: Option<String>,
@@ -56,14 +60,14 @@ struct RawConfig {
     #[serde(default)]
     image: Image,
     #[serde(default)]
-    caches: BTreeMap<String, Cache>,
+    caches: BTreeMap<String, RawCache>,
     #[serde(default)]
     env: BTreeMap<String, String>,
     #[serde(default)]
     secrets: BTreeMap<String, RawSecret>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Image {
     pub from: Option<String>,
@@ -74,13 +78,69 @@ pub struct Image {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawCache {
+    target: String,
+    #[serde(default)]
+    scope: Scope,
+    sharing: Option<Sharing>,
+    env: Option<String>,
+    #[serde(default)]
+    readonly: bool,
+    install: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    #[default]
+    Shared,
+    Workspace,
+}
+
+/// BuildKit `sharing=` mode. Every mount of one cache id uses the same value:
+/// BuildKit does not wait when a `shared` request meets a `locked` holder; it
+/// silently creates a fresh empty cache ref instead.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sharing {
+    #[default]
+    Shared,
+    Locked,
+    Private,
+}
+
+impl Sharing {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Sharing::Shared => "shared",
+            Sharing::Locked => "locked",
+            Sharing::Private => "private",
+        }
+    }
+}
+
+/// How the build uses a cache. A read-only cache is always `sharing=shared` and
+/// never mounted into the `mise install` layer, so those combinations cannot exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheAccess {
+    ReadWrite { sharing: Sharing, install: bool },
+    ReadOnly,
+}
+
+/// A validated `[caches.<name>]` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cache {
     pub target: String,
-    #[serde(default = "default_shared")]
-    pub scope: String,
-    #[serde(default = "default_shared")]
-    pub sharing: String,
+    pub scope: Scope,
     pub env: Option<String>,
+    pub access: CacheAccess,
+}
+
+/// The build layer a cache mount belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layer {
+    Install,
+    Run,
 }
 
 #[derive(Deserialize)]
@@ -119,10 +179,6 @@ impl SkippedSecret {
     }
 }
 
-fn default_shared() -> String {
-    "shared".into()
-}
-
 fn is_valid_env_name(name: &str) -> bool {
     !name.is_empty()
         && !name.as_bytes()[0].is_ascii_digit()
@@ -143,11 +199,72 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
 
 impl Cache {
     pub fn id(&self, name: &str, workspace_hash: u64) -> String {
-        match self.scope.as_str() {
-            "workspace" => format!("mise-buildx-{name}-{workspace_hash:016x}"),
-            _ => format!("mise-buildx-{name}"),
+        match self.scope {
+            Scope::Workspace => format!("mise-buildx-{name}-{workspace_hash:016x}"),
+            Scope::Shared => format!("mise-buildx-{name}"),
         }
     }
+
+    /// The single `sharing=` mode used for this cache in every layer.
+    pub fn sharing(&self) -> Sharing {
+        match self.access {
+            CacheAccess::ReadWrite { sharing, .. } => sharing,
+            CacheAccess::ReadOnly => Sharing::Shared,
+        }
+    }
+
+    /// The `--mount=type=cache,...` flag for `layer`, or `None` when the cache is
+    /// not mounted there.
+    pub fn mount(&self, name: &str, workspace_hash: u64, layer: Layer) -> Option<String> {
+        let readonly = match (layer, self.access) {
+            (Layer::Install, CacheAccess::ReadWrite { install: false, .. })
+            | (Layer::Install, CacheAccess::ReadOnly) => return None,
+            (Layer::Install, CacheAccess::ReadWrite { install: true, .. })
+            | (Layer::Run, CacheAccess::ReadWrite { .. }) => false,
+            (Layer::Run, CacheAccess::ReadOnly) => true,
+        };
+        Some(format!(
+            "--mount=type=cache,id={},target={},sharing={}{}",
+            self.id(name, workspace_hash),
+            self.target,
+            self.sharing().as_str(),
+            if readonly { ",ro" } else { "" }
+        ))
+    }
+}
+
+fn validate_cache(name: &str, raw: RawCache) -> Res<Cache> {
+    let bad_env = raw.env.as_deref().is_some_and(|e| !is_valid_env_name(e));
+    if name.is_empty()
+        || has_mount_meta(name)
+        || !raw.target.starts_with('/')
+        || has_mount_meta(&raw.target)
+        || bad_env
+    {
+        return Err(format!("invalid caches.{name}").into());
+    }
+    let access = match (raw.readonly, raw.sharing, raw.install) {
+        (true, _, Some(true)) => {
+            return Err(format!(
+                "caches.{name}: readonly caches are never mounted into mise install; remove install = true"
+            )
+            .into())
+        }
+        (true, None | Some(Sharing::Shared), _) => CacheAccess::ReadOnly,
+        (true, Some(_), _) => {
+            return Err(format!("caches.{name}: readonly requires sharing = \"shared\"").into())
+        }
+        (false, sharing, install) => CacheAccess::ReadWrite {
+            sharing: sharing.unwrap_or_default(),
+            install: install.unwrap_or(raw.scope == Scope::Shared),
+        },
+    };
+    Ok(Cache {
+        target: raw.target,
+        scope: raw.scope,
+        env: raw.env,
+        access,
+    })
 }
 
 fn read_config_pair(root: &Path, plain: &str, dot: &str) -> Res<Option<String>> {
@@ -184,7 +301,23 @@ impl Config {
             config.env.extend(overlay.env);
             config.secrets.extend(overlay.secrets);
         }
+        let data_dir = config.mise_data_dir();
+        for (name, cache) in &config.caches {
+            let installs = matches!(cache.access, CacheAccess::ReadWrite { install: true, .. });
+            if cache.target == data_dir && !installs {
+                return Err(format!(
+                    "caches.{name} holds MISE_DATA_DIR and must be writable in mise install; drop readonly and install = false"
+                )
+                .into());
+            }
+        }
         Ok(config)
+    }
+
+    pub fn mise_data_dir(&self) -> &str {
+        self.env
+            .get("MISE_DATA_DIR")
+            .map_or(DEFAULT_MISE_DATA_DIR, String::as_str)
     }
 }
 
@@ -208,19 +341,11 @@ fn parse_one(source: &str) -> Res<Config> {
             return Err("invalid env.MISE_DATA_DIR".into());
         }
     }
-    for (name, cache) in &raw.caches {
-        let bad_env = cache.env.as_deref().is_some_and(|e| !is_valid_env_name(e));
-        let ok = !name.is_empty()
-            && !has_mount_meta(name)
-            && cache.target.starts_with('/')
-            && !has_mount_meta(&cache.target)
-            && !bad_env
-            && matches!(cache.scope.as_str(), "shared" | "workspace")
-            && matches!(cache.sharing.as_str(), "shared" | "locked" | "private");
-        if !ok {
-            return Err(format!("invalid caches.{name}").into());
-        }
-    }
+    let caches = raw
+        .caches
+        .into_iter()
+        .map(|(name, cache)| Ok((name.clone(), validate_cache(&name, cache)?)))
+        .collect::<Res<BTreeMap<_, _>>>()?;
     let secrets = raw
         .secrets
         .iter()
@@ -231,7 +356,7 @@ fn parse_one(source: &str) -> Res<Config> {
         workspace_key: raw.workspace_key,
         ignore_outputs: raw.ignore_outputs,
         image: raw.image,
-        caches: raw.caches,
+        caches,
         env: raw.env,
         secrets,
     })
@@ -461,6 +586,87 @@ B = "3"
             Config::parse_and_merge(Some("[secrets.x]\nfile='${KEYSTORE}/a,b'"), None).is_err()
         );
         assert!(Config::parse_and_merge(Some("[secrets.x]\nfile='${KEYSTORE}'"), None).is_ok());
+    }
+
+    #[test]
+    fn resolves_cache_access_defaults_and_flags() {
+        let config = Config::parse_and_merge(
+            Some(
+                "[caches.cargo]\ntarget='/cache/cargo'\n\
+                 [caches.lockd]\ntarget='/cache/l'\nsharing='locked'\n\
+                 [caches.noinst]\ntarget='/cache/n'\ninstall=false\n\
+                 [caches.ws]\ntarget='/work/t'\nscope='workspace'\n\
+                 [caches.wsinst]\ntarget='/work/u'\nscope='workspace'\ninstall=true\n\
+                 [caches.samples]\ntarget='/samples'\nreadonly=true\n\
+                 [caches.samples2]\ntarget='/samples2'\nreadonly=true\nsharing='shared'\ninstall=false",
+            ),
+            None,
+        )
+        .unwrap();
+        let access = |name: &str| config.caches[name].access;
+        let rw = |sharing, install| CacheAccess::ReadWrite { sharing, install };
+        assert_eq!(access("cargo"), rw(Sharing::Shared, true));
+        assert_eq!(access("lockd"), rw(Sharing::Locked, true));
+        assert_eq!(access("noinst"), rw(Sharing::Shared, false));
+        assert_eq!(access("ws"), rw(Sharing::Shared, false));
+        assert_eq!(access("wsinst"), rw(Sharing::Shared, true));
+        assert_eq!(access("samples"), CacheAccess::ReadOnly);
+        assert_eq!(access("samples2"), CacheAccess::ReadOnly);
+
+        let samples = &config.caches["samples"];
+        assert_eq!(samples.mount("samples", 0, Layer::Install), None);
+        assert_eq!(
+            samples.mount("samples", 0, Layer::Run).as_deref(),
+            Some("--mount=type=cache,id=mise-buildx-samples,target=/samples,sharing=shared,ro")
+        );
+        let lockd = &config.caches["lockd"];
+        assert_eq!(
+            lockd.mount("lockd", 0, Layer::Install),
+            lockd.mount("lockd", 0, Layer::Run)
+        );
+        assert_eq!(
+            config.caches["noinst"].mount("noinst", 0, Layer::Install),
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_readonly_and_install_combinations() {
+        let parse = |src: &str| Config::parse_and_merge(Some(src), None);
+        for sharing in ["locked", "private"] {
+            let err = parse(&format!(
+                "[caches.s]\ntarget='/s'\nreadonly=true\nsharing='{sharing}'"
+            ))
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("readonly requires sharing"),
+                "{err}"
+            );
+        }
+        let err = parse("[caches.s]\ntarget='/s'\nreadonly=true\ninstall=true").unwrap_err();
+        assert!(
+            err.to_string().contains("never mounted into mise install"),
+            "{err}"
+        );
+        let err = parse("[caches.s]\ntarget='/s'\nreadonly=true\nsharing='locked'\ninstall=true")
+            .unwrap_err();
+        assert!(err.to_string().contains("caches.s"), "{err}");
+        assert!(parse("[caches.s]\ntarget='/s'\nsharing='bogus'").is_err());
+        assert!(parse("[caches.s]\ntarget='/s'\nscope='bogus'").is_err());
+        assert!(parse("[caches.s]\ntarget='/s'\nreadonly='yes'").is_err());
+
+        assert!(parse("[caches.d]\ntarget='/opt/mise-data'\ninstall=false").is_err());
+        assert!(parse("[caches.d]\ntarget='/opt/mise-data'\nreadonly=true").is_err());
+        assert!(
+            parse("[env]\nMISE_DATA_DIR='/m'\n[caches.d]\ntarget='/m'\nscope='workspace'").is_err()
+        );
+        assert!(parse("[caches.d]\ntarget='/opt/mise-data'\nsharing='locked'").is_ok());
+        // The local overlay is checked after merging.
+        assert!(Config::parse_and_merge(
+            Some("[caches.d]\ntarget='/m'\nreadonly=true"),
+            Some("[env]\nMISE_DATA_DIR='/m'"),
+        )
+        .is_err());
     }
 
     #[test]

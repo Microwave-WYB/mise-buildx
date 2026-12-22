@@ -52,3 +52,16 @@ jobs:
           grep -qx 'hello-buildx' out/result.txt
           "$BIN" exec --force --outputs out/exec.txt -- sh -c 'mkdir -p out && echo "exec:$GREETING" > out/exec.txt'
           grep -qx 'exec:hello-buildx' out/exec.txt
+          # A data cache filled by one build is visible to concurrent readonly builds, which cannot write it.
+          printf '\n[caches.data]\ntarget = "/data"\n' >> mise-buildx.toml
+          "$BIN" exec --force -- sh -c 'echo seeded > /data/seed'
+          printf '[caches.data]\ntarget = "/data"\nreadonly = true\n' > mise-buildx.local.toml
+          "$BIN" run --dry-run emit | grep -q 'id=mise-buildx-data,target=/data,sharing=shared,ro'
+          "$BIN" exec --force -- grep -qx seeded /data/seed & first=$!
+          "$BIN" exec --force -- grep -qx seeded /data/seed & second=$!
+          wait "$first"
+          wait "$second"
+          if "$BIN" exec --force -- touch /data/written; then
+            echo "readonly cache accepted a write" >&2
+            exit 1
+          fi
