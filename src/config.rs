@@ -39,7 +39,7 @@ from = "debian:trixie-slim" # or: dockerfile = "Dockerfile.ci", target = "ci", d
 # debug_keystore = { file = "${WIRELESSWIKI_DEBUG_KEYSTORE}", target = "/root/debug.keystore" } # skipped when the var is unset
 "#;
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Config {
     pub builder: Option<String>,
     pub workspace_key: Option<String>,
@@ -67,7 +67,7 @@ struct RawConfig {
     secrets: BTreeMap<String, RawSecret>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Image {
     pub from: Option<String>,
