@@ -921,7 +921,7 @@ mod tests {
     fn custom_mise_data_cache_keeps_its_sharing_in_both_layers() {
         let [install, run] = mounts_for("[caches.data]\ntarget='/opt/mise-data'\nsharing='locked'");
         let data = ("mise-buildx-data".to_string(), "locked".to_string(), false);
-        assert_eq!(install, [data.clone()]);
+        assert_eq!(install, run);
         assert_eq!(run, [data]);
     }
 
