@@ -52,6 +52,11 @@ jobs:
           grep -qx 'hello-buildx' out/result.txt
           "$BIN" exec --force --outputs out/exec.txt -- sh -c 'mkdir -p out && echo "exec:$GREETING" > out/exec.txt'
           grep -qx 'exec:hello-buildx' out/exec.txt
+          # Secret paths may contain CSV metacharacters; an unset env secret stays unset.
+          printf 's3cret' > "$WORK/a,\"b\".key"
+          printf '\n[secrets.key]\nfile = "${KEY_FILE}"\n[secrets.none]\nenv = "SMOKE_UNSET"\n' >> mise-buildx.toml
+          KEY_FILE="$WORK/a,\"b\".key" "$BIN" exec --force -- \
+            sh -c 'test "$(cat /run/secrets/key)" = s3cret && test -z "${SMOKE_UNSET+set}"'
           # A data cache filled by one build is visible to concurrent readonly builds, which cannot write it.
           printf '\n[caches.data]\ntarget = "/data"\n' >> mise-buildx.toml
           "$BIN" exec --force -- sh -c 'echo seeded > /data/seed'

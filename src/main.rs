@@ -1,22 +1,26 @@
 mod config;
+mod dockerfile;
 mod mise;
 
 use clap::{Args, Parser, Subcommand};
 use config::{
-    fnv1a64, resolve_secrets, Config, Layer, Res, ResolvedSecret, Sharing, DEFAULT_IMAGE,
-    INIT_TEMPLATE,
+    fnv1a64, read_file, resolve_secrets, Config, Image, Layer, Res, ResolvedSecret, Sharing,
+    INIT_TEMPLATE, MISE_DATA_CACHE_ID, WORK_DIR,
 };
+use rustix::process::{kill_process, Pid, Signal};
+use signal_hook::consts::{SIGCHLD, SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
 use std::collections::BTreeMap;
-use std::process::{Command, ExitCode, Stdio};
+use std::os::unix::{fs::DirBuilderExt, process::ExitStatusExt};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
-use std::{env, fmt::Write as _, fs, io::Write as _, path::Path, path::PathBuf};
+use std::{env, fmt::Write as _, fs, io, io::Write as _, path::Path, path::PathBuf};
 
 const MISE_VER: &str = "v2026.12.2";
 const MISE_SHA256_X64_MUSL: &str =
     "8fcf2b2397c9b01c3d1ebd3af93cd1eef100f40d19d8d0c4a3c3e3c80de79a10";
 const MISE_SHA256_ARM64_MUSL: &str =
     "2f5c21a6bd097808710a686964959ab9517057518e14d531e319bcf17e230821";
-const MISE_DATA_CACHE_ID: &str = "mise-buildx-mise-data";
 /// `mise install` and `mise run` mount MISE_DATA_DIR with the same mode, so a
 /// running build never forces a concurrent install onto an empty cache copy.
 /// mise serializes concurrent installs of one tool version with its own locks.
@@ -46,28 +50,39 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Write a commented mise-buildx.toml template
     Init {
+        /// Overwrite an existing config
         #[arg(long)]
         force: bool,
     },
+    /// Run a mise task on the builder and extract its declared outputs
     Run(RunArgs),
+    /// Run a one-shot command on the builder through `mise exec`
     #[command(visible_alias = "x")]
     Exec(ExecArgs),
+    /// Check the builder's worker network
     Doctor(DoctorArgs),
 }
 
 #[derive(Args)]
 struct CommonArgs {
-    #[arg(long)]
+    /// Buildx builder (default: $BUILDX_BUILDER, then the config's `builder`)
+    #[arg(long, value_name = "NAME")]
     builder: Option<String>,
+    /// Re-run even when BuildKit has a cached result; cache mounts are kept
     #[arg(long)]
     force: bool,
+    /// Rebuild the runner stage from scratch, including its cache mounts
     #[arg(long)]
     no_cache: bool,
-    #[arg(long = "outputs")]
+    /// Extra repo-relative output path or glob to extract (repeatable)
+    #[arg(long = "outputs", value_name = "PATH")]
     outputs: Vec<String>,
+    /// Buildx progress output
     #[arg(long, default_value = "plain", value_parser = ["auto", "plain", "tty"])]
     progress: String,
+    /// Print outputs, docker command and Dockerfile without building
     #[arg(long)]
     dry_run: bool,
 }
@@ -76,9 +91,12 @@ struct CommonArgs {
 struct RunArgs {
     #[command(flatten)]
     common: CommonArgs,
-    #[arg(long = "ignore-outputs")]
+    /// Glob of declared outputs to skip (repeatable)
+    #[arg(long = "ignore-outputs", value_name = "GLOB")]
     ignore_outputs: Vec<String>,
+    /// mise task name
     task: String,
+    /// Arguments for the task, after `--`
     #[arg(last = true)]
     task_args: Vec<String>,
 }
@@ -87,17 +105,31 @@ struct RunArgs {
 struct ExecArgs {
     #[command(flatten)]
     common: CommonArgs,
-    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    /// Command and its arguments; put `--` before it
+    #[arg(required = true, trailing_var_arg = true)]
     command: Vec<String>,
 }
 
 #[derive(Args)]
 struct DoctorArgs {
-    #[arg(long)]
+    /// Buildx builder to inspect (default: same as `run`)
+    #[arg(long, value_name = "NAME")]
     builder: Option<String>,
 }
 
+/// A private directory removed on drop.
 struct TmpDir(PathBuf);
+
+impl TmpDir {
+    /// Fails rather than reusing a path someone else created.
+    fn create() -> io::Result<Self> {
+        let name = format!("mise-buildx-{}-{}", std::process::id(), now_nanos());
+        let path = env::temp_dir().join(name);
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path))
+    }
+}
+
 impl Drop for TmpDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -172,7 +204,7 @@ fn run() -> Res<u8> {
                 .as_deref()
                 .or(env_builder.as_deref())
                 .or(config.builder.as_deref());
-            doctor(builder);
+            doctor(builder)?;
             Ok(0)
         }
     }
@@ -205,21 +237,17 @@ fn exec_build(
     outputs: &[String],
     mise_cmd: &str,
 ) -> Res<u8> {
-    if config.image.dockerignore.is_none() && !root.join(".dockerignore").exists() {
+    if config.dockerignore.is_none() && !root.join(".dockerignore").exists() {
         eprintln!(
             "mise-buildx: warning: no .dockerignore found; the full workspace (including .git and build artifacts) will be sent to BuildKit"
         );
     }
-    let (secrets, skipped_secrets) = resolve_secrets(&config.secrets, |name| env::var(name).ok());
+    let (secrets, skipped_secrets) = resolve_secrets(&config.secrets, |name| {
+        env::var_os(name).map(|value| value.to_string_lossy().into_owned())
+    });
     for skipped in &skipped_secrets {
         eprintln!("mise-buildx: {}", skipped.warning());
     }
-    let now_nanos = || {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    };
     let env_ws_key = env::var("MISE_BUILDX_WORKSPACE_KEY")
         .ok()
         .map(|s| s.trim().to_string())
@@ -242,38 +270,30 @@ fn exec_build(
     )?;
     let env_builder = env_builder_name();
     let builder = resolve_builder(common, env_builder.as_deref(), config);
-    let (df_arg, _tmp_dir) = match (&config.image.dockerignore, common.dry_run) {
-        (Some(ignore_file), true) => (
-            format!("<temp Dockerfile with dockerignore={ignore_file}>"),
-            None,
-        ),
-        (Some(ignore_file), false) => {
-            let dir = env::temp_dir().join(format!("mise-buildx-{}", std::process::id()));
-            fs::create_dir_all(&dir)?;
-            let df_path = dir.join("Dockerfile");
-            fs::write(&df_path, &dockerfile)?;
-            fs::write(
-                dir.join("Dockerfile.dockerignore"),
-                fs::read(root.join(ignore_file))?,
-            )?;
-            (df_path.to_string_lossy().into_owned(), Some(TmpDir(dir)))
-        }
-        (None, _) => ("-".into(), None),
+    let dockerignore = match &config.dockerignore {
+        Some(rel) => Some((rel, read_file(root, rel)?)),
+        None => None,
     };
-    let args = docker_args(
-        &ctx,
-        common,
-        env_builder.as_deref(),
-        !outputs.is_empty(),
-        &df_arg,
-    );
+    let docker_args = |df_arg: &str| {
+        docker_args(
+            &ctx,
+            common,
+            env_builder.as_deref(),
+            !outputs.is_empty(),
+            df_arg,
+        )
+    };
     if common.dry_run {
+        let df_arg = dockerignore.map_or_else(
+            || "-".to_string(),
+            |(rel, _)| format!("<temp Dockerfile with dockerignore={rel}>"),
+        );
         let out_summary = if outputs.is_empty() {
             "(none)".into()
         } else {
             outputs.join("\n")
         };
-        let quoted_args: Vec<_> = args.iter().map(|a| sh_quote(a)).collect();
+        let quoted_args: Vec<_> = docker_args(&df_arg).iter().map(|a| sh_quote(a)).collect();
         println!(
             "# Resolved outputs\n{out_summary}\n\n# Command\ndocker {}\n\n# Dockerfile\n{dockerfile}",
             quoted_args.join(" ")
@@ -285,16 +305,67 @@ fn exec_build(
             eprintln!("mise-buildx: {warning}");
         }
     }
+    // Registered before the temp dir exists, so no signal can leave it behind.
+    let signals = Signals::new([SIGCHLD, SIGINT, SIGTERM])?;
     let mut cmd = Command::new("docker");
-    cmd.args(&args).current_dir(root);
-    if df_arg == "-" {
-        cmd.stdin(Stdio::piped());
+    cmd.current_dir(root);
+    match dockerignore {
+        // BuildKit reads `<Dockerfile>.dockerignore` next to the Dockerfile, so both are files.
+        Some((_, patterns)) => {
+            let dir = TmpDir::create()?;
+            let df_path = dir.0.join("Dockerfile");
+            fs::write(&df_path, &dockerfile)?;
+            fs::write(dir.0.join("Dockerfile.dockerignore"), patterns)?;
+            cmd.args(docker_args(&df_path.to_string_lossy()));
+            run_docker(cmd, None, signals)
+        }
+        None => {
+            cmd.args(docker_args("-")).stdin(Stdio::piped());
+            run_docker(cmd, Some(&dockerfile), signals)
+        }
     }
-    let mut child = cmd.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(dockerfile.as_bytes())?;
+}
+
+/// Runs docker to completion and returns its exit code. SIGINT and SIGTERM are passed
+/// on instead of ending this process: docker then cancels the remote build, which it
+/// would otherwise finish as an orphan, and the caller still removes its temp files.
+/// SIGHUP keeps its default so `nohup` still works.
+fn run_docker(mut cmd: Command, stdin: Option<&str>, mut signals: Signals) -> Res<u8> {
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("failed to run docker: {err}"))?;
+    if let (Some(mut pipe), Some(text)) = (child.stdin.take(), stdin) {
+        match pipe.write_all(text.as_bytes()) {
+            // docker exited before reading; its own message and exit code say why.
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {}
+            result => result?,
+        }
     }
-    Ok(child.wait()?.code().unwrap_or(1) as u8)
+    for signal in signals.forever() {
+        if signal == SIGCHLD {
+            if let Some(status) = child.try_wait()? {
+                return Ok(exit_code(status));
+            }
+        } else if let Some(signal) = Signal::from_named_raw(signal) {
+            kill_process(Pid::from_child(&child), signal)?;
+        }
+    }
+    Ok(exit_code(child.wait()?))
+}
+
+/// The shell convention: the exit status, or 128 + the signal that ended the process.
+fn exit_code(status: ExitStatus) -> u8 {
+    let code = status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal));
+    code.and_then(|code| u8::try_from(code).ok()).unwrap_or(1)
+}
+
+fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
 }
 
 fn find_root() -> Res<PathBuf> {
@@ -381,41 +452,6 @@ fn heredoc_delim(body: &str) -> String {
     delim
 }
 
-fn prepare_custom_dockerfile(raw: &str, target: Option<&str>) -> Res<(String, String)> {
-    let mut lines: Vec<String> = raw.lines().map(String::from).collect();
-    let has_syntax = lines
-        .first()
-        .is_some_and(|l| l.trim_start().to_ascii_lowercase().starts_with("# syntax="));
-    let base_stage = match target {
-        Some(stage) => stage.to_string(),
-        None => {
-            let is_from = |line: &String| {
-                line.split_whitespace()
-                    .next()
-                    .is_some_and(|word| word.eq_ignore_ascii_case("FROM"))
-            };
-            let idx = lines
-                .iter()
-                .rposition(is_from)
-                .ok_or("dockerfile has no FROM")?;
-            let code = lines[idx].split('#').next().unwrap_or("");
-            let tokens: Vec<_> = code.split_whitespace().collect();
-            if let Some(pos) = tokens.iter().position(|tok| tok.eq_ignore_ascii_case("AS")) {
-                (*tokens.get(pos + 1).ok_or("malformed FROM ... AS")?).into()
-            } else {
-                lines[idx] = format!("{} AS mise_buildx_base", code.trim_end());
-                "mise_buildx_base".into()
-            }
-        }
-    };
-    let prefix = if has_syntax {
-        ""
-    } else {
-        "# syntax=docker/dockerfile:1\n"
-    };
-    Ok((format!("{prefix}{}\n", lines.join("\n")), base_stage))
-}
-
 /// The resolved view downstream renders from: validated config, the secrets that
 /// resolved (skipped ones are gone), and the workspace root.
 struct BuildCtx<'a> {
@@ -433,12 +469,13 @@ fn synthesize_dockerfile(
     mise_files: &[String],
 ) -> Res<String> {
     let (config, secrets, root) = (ctx.config, ctx.secrets, ctx.root);
-    let (mut df, base_stage) = if let Some(path) = &config.image.dockerfile {
-        let raw = fs::read_to_string(root.join(path))?;
-        prepare_custom_dockerfile(&raw, config.image.target.as_deref())?
-    } else {
-        let from_image = config.image.from.as_deref().unwrap_or(DEFAULT_IMAGE);
-        let default_base = format!(
+    let (mut df, base_stage) = match &config.image {
+        Image::Dockerfile { path, target } => {
+            dockerfile::prepare(&read_file(root, path)?, target.as_deref())
+                .map_err(|err| format!("{path}: {err}"))?
+        }
+        Image::From(from_image) => {
+            let default_base = format!(
             "# syntax=docker/dockerfile:1\nFROM {from_image} AS mise_buildx_base\n\
              RUN if ! command -v mise >/dev/null 2>&1; then \\\n  \
                if command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git && rm -rf /var/lib/apt/lists/*; \\\n  \
@@ -454,19 +491,20 @@ fn synthesize_dockerfile(
                rm -f /tmp/mise.tgz; \\\n\
              fi\n"
         );
-        (default_base, "mise_buildx_base".into())
+            (default_base, "mise_buildx_base".into())
+        }
     };
 
     let data_dir = config.mise_data_dir();
     writeln!(
         df,
-        "\nFROM {base_stage} AS mise_buildx_runner\nWORKDIR /work"
+        "\nFROM {base_stage} AS mise_buildx_runner\nWORKDIR {WORK_DIR}"
     )?;
     if !config.env.contains_key("MISE_DATA_DIR") {
         writeln!(df, "ENV MISE_DATA_DIR={data_dir}")?;
     }
     if !config.env.contains_key("MISE_TRUSTED_CONFIG_PATHS") {
-        writeln!(df, "ENV MISE_TRUSTED_CONFIG_PATHS=/work")?;
+        writeln!(df, "ENV MISE_TRUSTED_CONFIG_PATHS={WORK_DIR}")?;
     }
     for cache in config.caches.values() {
         if let Some(env_var) = &cache.env {
@@ -600,7 +638,8 @@ fn docker_args(
                 } else {
                     root.join(src)
                 };
-                push_kv("--secret", format!("id={id},src={}", resolved.display()));
+                let src = csv_field(&format!("src={}", resolved.display()));
+                push_kv("--secret", format!("id={id},{src}"));
             }
         }
     }
@@ -621,7 +660,15 @@ fn escape_env(value: &str) -> String {
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('$', "\\$")
-        .replace('\n', "\\n")
+}
+
+/// Quotes one field of a buildx `key=value,...` flag, which is parsed as a CSV line.
+fn csv_field(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
 }
 
 fn sh_quote(value: &str) -> String {
@@ -699,34 +746,32 @@ fn host_network_warning(builder: Option<&str>, networks: &[String]) -> Option<St
     ))
 }
 
-fn doctor(builder: Option<&str>) {
+fn doctor(builder: Option<&str>) -> Res<()> {
     let label = builder.unwrap_or("(active default)");
-    match inspect_builder_networks(builder) {
-        Ok(networks) => {
-            let shown = if networks.is_empty() {
-                "(no worker network label reported)".to_string()
-            } else {
-                networks.join(", ")
-            };
-            println!("Builder: {label}");
-            println!("Worker network: {shown}");
-            match host_network_warning(builder, &networks) {
-                Some(warning) => eprintln!("mise-buildx: {warning}"),
-                None if !networks.is_empty() => {
-                    println!("OK: worker network is not \"host\"; RUN steps are network-isolated.");
-                }
-                None => {
-                    println!(
-                        "Unknown: no worker network label; run `docker buildx inspect --bootstrap <builder>` to populate labels."
-                    );
-                }
-            }
+    let networks = inspect_builder_networks(builder).map_err(|err| {
+        format!(
+            "could not inspect builder {label}: {err}\ncheck `docker buildx ls` and the builder name/context."
+        )
+    })?;
+    let shown = if networks.is_empty() {
+        "(no worker network label reported)".to_string()
+    } else {
+        networks.join(", ")
+    };
+    println!("Builder: {label}");
+    println!("Worker network: {shown}");
+    match host_network_warning(builder, &networks) {
+        Some(warning) => eprintln!("mise-buildx: {warning}"),
+        None if !networks.is_empty() => {
+            println!("OK: worker network is not \"host\"; RUN steps are network-isolated.");
         }
-        Err(err) => {
-            eprintln!("mise-buildx: could not inspect builder {label}: {err}");
-            eprintln!("mise-buildx: check `docker buildx ls` and the builder name/context.");
+        None => {
+            println!(
+                "Unknown: no worker network label; run `docker buildx inspect --bootstrap <builder>` to populate labels."
+            );
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -749,7 +794,7 @@ mod tests {
     }
 
     fn resolved_of(config: &Config) -> BTreeMap<String, ResolvedSecret> {
-        resolve_secrets(&config.secrets, |_| None).0
+        resolve_secrets(&config.secrets, |_| Some("set".into())).0
     }
 
     fn ctx<'a>(
@@ -958,18 +1003,6 @@ mod tests {
     }
 
     #[test]
-    fn prepares_custom_dockerfile_stages() {
-        let (rendered, stage) =
-            prepare_custom_dockerfile("FROM rust:1.85\nRUN true", None).unwrap();
-        assert_eq!(stage, "mise_buildx_base");
-        assert!(rendered.contains("FROM rust:1.85 AS mise_buildx_base"));
-
-        let (_, target_stage) =
-            prepare_custom_dockerfile("FROM rust:1.85 AS ci\nFROM alpine", Some("ci")).unwrap();
-        assert_eq!(target_stage, "ci");
-    }
-
-    #[test]
     fn resolves_workspace_key_and_discovers_mise_files() {
         let config = Config::parse_and_merge(Some("workspace_key = 'from-cfg'"), None).unwrap();
         let root = Path::new("/repo/work");
@@ -1056,6 +1089,17 @@ mod tests {
             }
             _ => panic!("expected exec subcommand"),
         }
+
+        // A mistyped option is an error, not the start of the remote command.
+        assert!(Cli::try_parse_from(["mise-buildx", "x", "--forse", "--", "true"]).is_err());
+        let bare = Cli::try_parse_from(["mise-buildx", "x", "cargo", "test", "--force"]).unwrap();
+        match bare.cmd {
+            Cmd::Exec(exec_args) => {
+                assert!(!exec_args.common.force);
+                assert_eq!(exec_args.command, ["cargo", "test", "--force"]);
+            }
+            _ => panic!("expected exec subcommand"),
+        }
     }
 
     #[test]
@@ -1116,8 +1160,10 @@ mod tests {
             dry_run: false,
         };
 
-        let (resolved, skipped) = resolve_secrets(&config.secrets, |name| {
-            (name == "KEYSTORE").then(|| "/keys/dbg.keystore".to_string())
+        let (resolved, skipped) = resolve_secrets(&config.secrets, |name| match name {
+            "KEYSTORE" => Some("/keys/a,\"b\".keystore".to_string()),
+            "TOK" => Some(String::new()),
+            _ => None,
         });
         assert!(skipped.is_empty());
         let df = synthesize_dockerfile(
@@ -1134,17 +1180,15 @@ mod tests {
         let args = docker_args(&ctx(&config, &resolved, root), &common, None, false, "-");
         assert!(args
             .windows(2)
-            .any(|w| w == ["--secret", "id=ks,src=/keys/dbg.keystore"]));
+            .any(|w| w == ["--secret", "id=ks,\"src=/keys/a,\"\"b\"\".keystore\""]));
+        assert!(args.windows(2).any(|w| w == ["--secret", "id=tok,env=TOK"]));
         assert!(args
             .windows(2)
             .any(|w| w == ["--secret", "id=plain,src=/repo/work/rc"]));
 
         let (resolved, skipped) = resolve_secrets(&config.secrets, |_| None);
-        assert_eq!(skipped.len(), 1);
-        assert_eq!(
-            skipped[0].warning(),
-            "secrets.ks skipped: KEYSTORE is not set"
-        );
+        let skipped_ids: Vec<&str> = skipped.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(skipped_ids, ["ks", "tok"]);
         let df = synthesize_dockerfile(
             &ctx(&config, &resolved, root),
             "mise run 'x'",
@@ -1154,14 +1198,14 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert!(!df.contains("id=ks"));
+        assert!(!df.contains("id=ks") && !df.contains("id=tok"));
         assert!(df.contains("--mount=type=secret,id=plain,target=/run/secrets/plain"));
-        assert!(df.contains("--mount=type=secret,id=tok,env=TOK"));
         let args = docker_args(&ctx(&config, &resolved, root), &common, None, false, "-");
-        assert!(!args.iter().any(|a| a.contains("id=ks")));
+        assert!(!args
+            .iter()
+            .any(|a| a.contains("id=ks") || a.contains("id=tok")));
         assert!(args
             .windows(2)
             .any(|w| w == ["--secret", "id=plain,src=/repo/work/rc"]));
-        assert!(args.windows(2).any(|w| w == ["--secret", "id=tok,env=TOK"]));
     }
 }

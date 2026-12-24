@@ -11,19 +11,54 @@ pub fn collect_outputs(
     ignore: &[String],
     mise_env: Option<&str>,
 ) -> Res<Vec<String>> {
-    collect_with(root, task, extra, ignore, |dir, name| {
+    let mise_json = |dir: &Path, args: &[&str]| -> Res<Value> {
         let mut cmd = Command::new("mise");
-        cmd.args(["tasks", "info", "--json", name]).current_dir(dir);
+        cmd.args(args).current_dir(dir);
         if let Some(env_val) = mise_env {
             cmd.env("MISE_ENV", env_val);
         }
-        let output = cmd.output()?;
+        let output = cmd
+            .output()
+            .map_err(|err| format!("failed to run mise: {err}"))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("mise tasks info {name}: {}", stderr.trim()).into());
+            return Err(format!("mise {}: {}", args.join(" "), stderr.trim()).into());
         }
         Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    collect_with(root, task, extra, ignore, |dir, query| match query {
+        Query::Info(name) => mise_json(dir, &["tasks", "info", "--json", name]),
+        Query::List => mise_json(dir, &["tasks", "ls", "--json", "--hidden", "--all"]),
     })
+}
+
+/// What output discovery asks mise.
+pub enum Query<'a> {
+    /// One task's definition.
+    Info(&'a str),
+    /// The definitions of all tasks.
+    List,
+}
+
+/// The tasks a pattern such as `lint:*` selects. `mise tasks info <pattern>` only
+/// describes the first match, while `mise run` runs all of them. Like in mise, `*`
+/// stops at `:`; a pattern in a monorepo project is relative to that project.
+fn matching_tasks(pattern: &str, dependent: &str, tasks: &Value) -> Vec<String> {
+    let absolute = match dependent.split_once(':') {
+        Some((project, _)) if project.starts_with("//") && !pattern.starts_with("//") => {
+            format!("{project}:{}", pattern.trim_start_matches(':'))
+        }
+        _ => pattern.to_string(),
+    };
+    let glob = absolute.replace(':', "/");
+    tasks
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|task| task["name"].as_str())
+        .filter(|name| glob_match(&glob, &name.replace(':', "/")))
+        .map(String::from)
+        .collect()
 }
 
 pub fn collect_with<F>(
@@ -31,20 +66,36 @@ pub fn collect_with<F>(
     task: &str,
     extra: &[String],
     ignore: &[String],
-    mut query_task: F,
+    mut query: F,
 ) -> Res<Vec<String>>
 where
-    F: FnMut(&Path, &str) -> Res<Value>,
+    F: FnMut(&Path, Query) -> Res<Value>,
 {
     let mut visited = HashSet::new();
     let mut outputs = Vec::new();
-    let mut stack = vec![(root.to_path_buf(), task.to_string())];
+    // (directory to ask in, task name or pattern, name of the task depending on it)
+    let mut stack = vec![(root.to_path_buf(), task.to_string(), String::new())];
 
-    while let Some((dir, name)) = stack.pop() {
+    while let Some((dir, name, dependent)) = stack.pop() {
         if !visited.insert(format!("q:{}:{name}", dir.display())) {
             continue;
         }
-        let info = query_task(&dir, &name)?;
+        if name.contains(['*', '?', '[', '{']) {
+            let matches = matching_tasks(&name, &dependent, &query(&dir, Query::List)?);
+            if matches.is_empty() {
+                eprintln!(
+                    "mise-buildx: no task matches {name}; its outputs are not collected (supported: *, **, ?)"
+                );
+            }
+            stack.extend(
+                matches
+                    .into_iter()
+                    .rev()
+                    .map(|m| (dir.clone(), m, name.clone())),
+            );
+            continue;
+        }
+        let info = query(&dir, Query::Info(&name))?;
         let source = info["source"].as_str().unwrap_or("");
         let resolved_name = info["name"].as_str().unwrap_or(&name);
         if !visited.insert(format!("t:{source}:{resolved_name}")) {
@@ -75,14 +126,19 @@ where
                     let dep_name = dep
                         .as_str()
                         .and_then(|s| s.split_whitespace().next())
-                        .or_else(|| dep.as_array()?.first()?.as_str());
+                        .or_else(|| dep.as_array()?.first()?.as_str())
+                        .or_else(|| dep["task"].as_str());
                     if let Some(dep_name) = dep_name {
                         let next_dir = if dep_name.starts_with("//") {
                             root
                         } else {
                             config_dir
                         };
-                        stack.push((next_dir.to_path_buf(), dep_name.into()));
+                        stack.push((
+                            next_dir.to_path_buf(),
+                            dep_name.into(),
+                            resolved_name.into(),
+                        ));
                     }
                 }
             }
@@ -187,7 +243,10 @@ mod tests {
         let root = Path::new("/repo");
         let ignore = vec!["**/node_modules".into(), "**/node_modules/**".into()];
         let extra = vec!["web/node_modules/keep.txt".into()];
-        let outputs = collect_with(root, "build", &extra, &ignore, |dir, name| {
+        let outputs = collect_with(root, "build", &extra, &ignore, |dir, query| {
+            let Query::Info(name) = query else {
+                return Err("no pattern to resolve".into());
+            };
             let json = match (dir.to_str().unwrap(), name) {
                 ("/repo", "build") => r#"{"name":"build","source":"/repo/mise.toml","dir":"/repo","depends":[["gen","--x"],"//sub:p"],"depends_post":["post --ok"],"outputs":["dist/a","{{ vars.x }}/bad","web/node_modules/**"]}"#,
                 ("/repo", "gen") => r#"{"name":"gen","source":"/repo/mise.toml","depends":["build"],"outputs":["./g.out"]}"#,
@@ -208,6 +267,65 @@ mod tests {
                 "sub/l/*.txt",
                 "web/node_modules/keep.txt"
             ]
+        );
+    }
+
+    #[test]
+    fn follows_patterns_and_table_dependencies() {
+        let task = |name: &str, dir: &str, depends: Value| {
+            let output = name.replace([':', '/'], "_");
+            serde_json::json!({
+                "name": name, "source": format!("{dir}/mise.toml"),
+                "depends": depends, "outputs": [output],
+            })
+        };
+        let collect = |start: &str, tasks: Vec<Value>| {
+            collect_with(
+                Path::new("/repo"),
+                start,
+                &[],
+                &[],
+                |_, query| match query {
+                    Query::List => Ok(Value::Array(tasks.clone())),
+                    Query::Info(name) => tasks
+                        .iter()
+                        .find(|task| task["name"] == name)
+                        .cloned()
+                        .ok_or_else(|| format!("unexpected {name}").into()),
+                },
+            )
+            .unwrap()
+        };
+        let none = serde_json::json!([]);
+        let flat = vec![
+            task(
+                "all",
+                "/repo",
+                serde_json::json!(["lint:*", {"task": "gen", "env": {"A": "1"}}]),
+            ),
+            task("lint:a", "/repo", none.clone()),
+            task("lint:b", "/repo", none.clone()),
+            task("lint:b:deep", "/repo", none.clone()),
+            task("gen", "/repo", none.clone()),
+        ];
+        assert_eq!(
+            collect("all", flat.clone()),
+            ["all", "lint_a", "lint_b", "gen"]
+        );
+        assert_eq!(
+            collect("lint:**", flat),
+            ["lint_a", "lint_b", "lint_b_deep"]
+        );
+
+        let monorepo = vec![
+            task("//sub:all", "/repo/sub", serde_json::json!([":gen*"])),
+            task("//sub:gen1", "/repo/sub", none.clone()),
+            task("//sub:gen2", "/repo/sub", none.clone()),
+            task("//other:gen3", "/repo/other", none),
+        ];
+        assert_eq!(
+            collect("//sub:all", monorepo),
+            ["sub/__sub_all", "sub/__sub_gen1", "sub/__sub_gen2"]
         );
     }
 
